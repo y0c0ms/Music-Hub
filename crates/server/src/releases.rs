@@ -308,7 +308,7 @@ mod tests {
                 &["Immortal", "Javari (feat. X)"],
             ),
         ]);
-        assert_eq!(titles(&out), vec!["Port Antonio", "4 Your Eyez Only"]);
+        assert_eq!(titles(&out), vec!["4 Your Eyez Only", "Port Antonio"]);
     }
 
     #[test]
