@@ -31,6 +31,11 @@ fn ymd(days_ago: i64) -> String {
         .to_string()
 }
 
+/// A playlist id of the length `YouTube` uses; shorter ones are refused.
+fn playlist(name: &str) -> String {
+    format!("OLAK5uy_{name:x<33}")
+}
+
 /// A `yt-dlp` that knows one channel, "Zqband", and writes down how it was called.
 fn fake_ytdlp(dir: &std::path::Path) {
     let song = |title: &str, date: &str| json!({ "title": title, "release_date": date });
@@ -38,45 +43,45 @@ fn fake_ytdlp(dir: &std::path::Path) {
     let thumb = json!([{ "width": 640, "url": "https://i9.ytimg.com/x.jpg?sqp=1" }]);
     let files = [
         (
-            "shelf",
+            "shelf".to_owned(),
             json!({ "entries": [
-                { "id": "OLAK5uy_album", "title": "Whole Record" },
-                { "id": "OLAK5uy_old", "title": "Old Record" },
-                { "id": "OLAK5uy_stale", "title": "Untouched Record" },
-                { "id": "OLAK5uy_ahead", "title": "Ahead" },
-                { "id": "OLAK5uy_alone", "title": "Alone" },
-                { "id": "OLAK5uy_empty", "title": "Withdrawn" },
+                { "id": playlist("album"), "title": "Whole Record" },
+                { "id": playlist("old"), "title": "Old Record" },
+                { "id": playlist("stale"), "title": "Untouched Record" },
+                { "id": playlist("ahead"), "title": "Ahead" },
+                { "id": playlist("alone"), "title": "Alone" },
+                { "id": playlist("empty"), "title": "Withdrawn" },
             ]}),
         ),
         (
-            "OLAK5uy_album",
+            playlist("album"),
             json!({ "modified_date": recent, "thumbnails": thumb, "entries": [
                 song("Ahead", &recent), song("Middle", &recent), song("Last", &recent),
                 song("Closing", &recent),
             ]}),
         ),
         (
-            "OLAK5uy_old",
+            playlist("old"),
             json!({ "modified_date": recent, "thumbnails": thumb, "entries": [
                 song("Classic", "20130909"), song("Hit", "20130909"),
             ]}),
         ),
         (
-            "OLAK5uy_stale",
+            playlist("stale"),
             json!({ "modified_date": "20190101", "entries": [] }),
         ),
         (
-            "OLAK5uy_ahead",
+            playlist("ahead"),
             json!({ "modified_date": recent, "thumbnails": thumb,
                     "entries": [song("Ahead", &recent)] }),
         ),
         (
-            "OLAK5uy_alone",
+            playlist("alone"),
             json!({ "modified_date": recent, "thumbnails": thumb,
                     "entries": [song("Alone", &recent)] }),
         ),
         (
-            "OLAK5uy_empty",
+            playlist("empty"),
             json!({ "modified_date": recent, "entries": [] }),
         ),
     ];
