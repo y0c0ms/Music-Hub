@@ -746,7 +746,7 @@
     {/if}
   {:else}
   {#if loading}
-    <div class="flex-1 flex items-center justify-center"><Spinner label="Building a deck" /></div>
+    <div class="flex-1 flex items-center justify-center"><Spinner label="Looking for music you might like — about 15 seconds" /></div>
   {:else if error && !top}
     <div class="flex-1 flex flex-col items-center justify-center gap-3 text-center px-6">
       <AlertTriangle class="w-6 h-6 text-red-400" />
