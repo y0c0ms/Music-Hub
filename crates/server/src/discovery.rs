@@ -1240,7 +1240,13 @@ async fn fill_tracklists(http: &reqwest::Client, releases: &mut [Release]) {
         .collect();
     for i in wanted {
         tokio::time::sleep(MB_RATE).await;
-        let tracks = musicbrainz_tracks(http, &releases[i].tracklist_path).await;
+        let request = http
+            .get(format!("{MB_BASE}/{}", releases[i].tracklist_path))
+            .header(header::USER_AGENT, MB_USER_AGENT);
+        let tracks = musicbrainz(request, MB_BUSY_WAIT)
+            .await
+            .map(|body| parse_recordings(&body))
+            .unwrap_or_default();
         if tracks.is_empty() {
             tracing::warn!(title = %releases[i].title, "new-releases: no tracklist from MusicBrainz");
             continue;
@@ -1250,26 +1256,27 @@ async fn fill_tracklists(http: &reqwest::Client, releases: &mut [Release]) {
     }
 }
 
-/// One tracklist from MusicBrainz, asked again a few times while it says it is busy.
-async fn musicbrainz_tracks(http: &reqwest::Client, path: &str) -> Vec<String> {
-    for _ in 0..3 {
-        let resp = http
-            .get(format!("{MB_BASE}/{path}"))
-            .header(header::USER_AGENT, MB_USER_AGENT)
-            .send()
-            .await;
-        if let Ok(resp) = resp {
-            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
-                return resp
-                    .json::<Value>()
-                    .await
-                    .map(|body| parse_recordings(&body))
-                    .unwrap_or_default();
-            }
+/// How often a busy MusicBrainz is asked again, and how long to wait in between.
+const MB_TRIES: usize = 4;
+const MB_BUSY_WAIT: Duration = Duration::from_secs(3);
+
+/// Send a MusicBrainz request, asking again while it answers 503.
+///
+/// It does that often, and the body is still JSON, so a busy answer used to read
+/// as "this artist has nothing new".
+async fn musicbrainz(request: reqwest::RequestBuilder, busy_wait: Duration) -> Option<Value> {
+    for attempt in 0..MB_TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(busy_wait).await;
         }
-        tokio::time::sleep(MB_RATE * 3).await;
+        let Ok(resp) = request.try_clone()?.send().await else {
+            continue;
+        };
+        if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+            return resp.json::<Value>().await.ok();
+        }
     }
-    Vec::new()
+    None
 }
 
 /// The user's most-played artists, reduced to lead names and de-duplicated, for
@@ -1307,16 +1314,12 @@ async fn artist_new_releases(
         "artist:\"{}\" AND firstreleasedate:[{since} TO *]",
         lucene_escape(artist)
     );
-    let resp = http
+    let request = http
         .get(format!("{MB_BASE}/release-group"))
         .query(&[("query", query.as_str()), ("fmt", "json"), ("limit", "25")])
-        .header(header::USER_AGENT, MB_USER_AGENT)
-        .send()
-        .await;
-    let Ok(resp) = resp else {
-        return Vec::new();
-    };
-    let Ok(body) = resp.json::<Value>().await else {
+        .header(header::USER_AGENT, MB_USER_AGENT);
+    let Some(body) = musicbrainz(request, MB_BUSY_WAIT).await else {
+        tracing::warn!(%artist, "new-releases: MusicBrainz did not answer");
         return Vec::new();
     };
     parse_release_groups(&body, artist, since, today)
@@ -2429,6 +2432,49 @@ mod tests {
         assert!(out[0]
             .cover
             .contains("coverartarchive.org/release-group/rg1"));
+    }
+
+    /// A server on localhost that answers with these responses, one per request.
+    async fn canned(responses: Vec<(u16, &'static str)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_busy_musicbrainz_is_asked_again_not_read_as_empty() {
+        const BUSY: (u16, &str) = (503, r#"{"error":"busy"}"#);
+        let client = reqwest::Client::new();
+        let url = canned(vec![BUSY, BUSY, (200, r#"{"release-groups":[1]}"#)]).await;
+        let body = musicbrainz(client.get(&url), Duration::ZERO).await.unwrap();
+        assert_eq!(body["release-groups"], json!([1]));
+
+        let url = canned(vec![BUSY; MB_TRIES]).await;
+        assert!(musicbrainz(client.get(&url), Duration::ZERO)
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn titles_in_other_alphabets_stay_apart() {
+        assert_ne!(norm("Группа крови"), norm("Звезда"));
+        assert_eq!(norm("Группа крови!"), norm("группа  КРОВИ"));
+        let owned = vec![("Кино".to_owned(), "Звезда".to_owned())];
+        assert!(!owned_track(&owned, "Кино", "Группа крови"));
     }
 
     #[test]
