@@ -350,7 +350,7 @@ mod tests {
                 song_count: 0,
                 ..Default::default()
             }),
-            json!({"id":"ar1","name":"Band","albumCount":0})
+            json!({"id":"ar1","name":"Band","albumCount":0,"songCount":0})
         );
     }
 
