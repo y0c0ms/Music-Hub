@@ -119,9 +119,11 @@
   function onQuery() {
     clearTimeout(debounce);
     ctrl?.abort();
+    // Now, not when the next search starts: the aborted one still settles, and
+    // while it was the newest it switched the loading state off again.
+    seq++;
     const term = q.trim();
     if (!term) {
-      seq++;
       results = null;
       acquirable = [];
       acqError = '';
