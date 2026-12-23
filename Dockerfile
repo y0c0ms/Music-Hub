@@ -61,12 +61,17 @@ FROM alpine:3.24@sha256:ce9e1e6d23f04a0b7593445a062a9fc73ed52f8260b9396f77a95829
 # without it, and the tag rewrite shells to python3 + mutagen because ffmpeg's
 # Ogg muxer drops embedded cover art. Both are pinned by version and hash in
 # docker/requirements.txt; bump yt-dlp there when YouTube breaks it again.
+# deno is the JavaScript runtime yt-dlp needs to solve YouTube's challenges
+# (with yt-dlp-ejs, pulled in by yt-dlp[default]); `pip check` fails the build if
+# a bump leaves the two out of step.
 COPY docker/requirements.txt /tmp/requirements.txt
 RUN apk upgrade --no-cache \
-    && apk add --no-cache ca-certificates tzdata ffmpeg python3 py3-pip \
+    && apk add --no-cache ca-certificates tzdata ffmpeg python3 py3-pip deno \
     && pip install --no-cache-dir --break-system-packages --require-hashes -r /tmp/requirements.txt \
     && rm /tmp/requirements.txt \
+    && pip check \
     && yt-dlp --version \
+    && deno --version \
     && python3 -c "import mutagen; print('mutagen', mutagen.version_string)" \
     && adduser -D -u 1000 -h /home/app app
 COPY --from=build /music-hub /usr/local/bin/music-hub

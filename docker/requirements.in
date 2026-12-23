@@ -1,2 +1,2 @@
-yt-dlp==2026.10.26
+yt-dlp[default]==2026.12.12
 mutagen==1.48.1
