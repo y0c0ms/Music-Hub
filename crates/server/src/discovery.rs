@@ -605,19 +605,10 @@ async fn find_release(
         tokio::time::sleep(MB_RATE).await;
     }
     songs.truncate(MAX_SONGS_BY_NAME);
+    let wanted = songs.len();
     // Four at a time, in album order: one by one an album took half a minute.
-    let tracks: Vec<Acquire> = futures::stream::iter(&songs)
-        .map(|song| async move {
-            let hits = mh_media::acquire::search_source(&format!("{artist} {song}"), 5)
-                .await
-                .ok()?;
-            let hit = pick_song(&hits, artist, song)?;
-            Some(Acquire {
-                title: song.clone(),
-                artist: artist.to_owned(),
-                ..hit
-            })
-        })
+    let tracks: Vec<Acquire> = futures::stream::iter(songs)
+        .map(|song| find_song(artist.to_owned(), song))
         .buffered(4)
         .filter_map(std::future::ready)
         .collect()
@@ -625,7 +616,7 @@ async fn find_release(
     if tracks.is_empty() {
         return None;
     }
-    tracing::info!(%artist, %title, songs = songs.len(), found = tracks.len(), "release found song by song");
+    tracing::info!(%artist, %title, songs = wanted, found = tracks.len(), "release found song by song");
     Some(AcquireAlbum {
         title: title.to_owned(),
         artist: artist.to_owned(),
@@ -633,6 +624,19 @@ async fn find_release(
         duration_sec: tracks.iter().map(|t| t.duration).sum(),
         tracks,
         ..Default::default()
+    })
+}
+
+/// The upload of one song by this artist, under the song's own title.
+async fn find_song(artist: String, song: String) -> Option<Acquire> {
+    let hits = mh_media::acquire::search_source(&format!("{artist} {song}"), 5)
+        .await
+        .ok()?;
+    let hit = pick_song(&hits, &artist, &song)?;
+    Some(Acquire {
+        title: song,
+        artist,
+        ..hit
     })
 }
 
