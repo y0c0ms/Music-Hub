@@ -17,6 +17,7 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use futures::StreamExt as _;
 use mh_core::model::{Acquire, AcquireAlbum, DiscoveryCard, SwipeResult};
 use mh_core::Config;
 use rand::seq::SliceRandom;
@@ -604,18 +605,23 @@ async fn find_release(
         tokio::time::sleep(MB_RATE).await;
     }
     songs.truncate(MAX_SONGS_BY_NAME);
-    let mut tracks = Vec::new();
-    for song in &songs {
-        if let Ok(hits) = mh_media::acquire::search_source(&format!("{artist} {song}"), 5).await {
-            if let Some(hit) = pick_song(&hits, artist, song) {
-                tracks.push(Acquire {
-                    title: song.clone(),
-                    artist: artist.to_owned(),
-                    ..hit
-                });
-            }
-        }
-    }
+    // Four at a time, in album order: one by one an album took half a minute.
+    let tracks: Vec<Acquire> = futures::stream::iter(&songs)
+        .map(|song| async move {
+            let hits = mh_media::acquire::search_source(&format!("{artist} {song}"), 5)
+                .await
+                .ok()?;
+            let hit = pick_song(&hits, artist, song)?;
+            Some(Acquire {
+                title: song.clone(),
+                artist: artist.to_owned(),
+                ..hit
+            })
+        })
+        .buffered(4)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
     if tracks.is_empty() {
         return None;
     }
