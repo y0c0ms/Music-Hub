@@ -195,6 +195,12 @@ pub async fn search_source(q: &str, n: usize) -> Result<Vec<Acquire>> {
 /// to this, and the parser never reserves more than this however `n` arrived.
 const MAX_SEARCH_RESULTS: usize = 25;
 
+/// The picture YouTube serves for any video, by id. Unlike the signed ones in a
+/// search answer, its address does not expire.
+fn video_thumb(id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+}
+
 fn parse_search_entries(out: &[u8], n: usize) -> Vec<Acquire> {
     let n = n.min(MAX_SEARCH_RESULTS);
     let text = String::from_utf8_lossy(out);
@@ -217,6 +223,13 @@ fn parse_search_entries(out: &[u8], n: usize) -> Vec<Acquire> {
         if title.is_empty() {
             continue;
         }
+        // A flat search lists `thumbnails` and leaves `thumbnail` empty, so without
+        // this no online result and no Explore card ever had a picture.
+        let thumb = if e.thumbnail.is_empty() {
+            video_thumb(&e.id)
+        } else {
+            e.thumbnail
+        };
         results.push(Acquire {
             source_id: e.id,
             title,
@@ -225,7 +238,7 @@ fn parse_search_entries(out: &[u8], n: usize) -> Vec<Acquire> {
                 &clean_channel(&first_non_empty(&[&e.uploader, &e.channel])),
             ]),
             duration: duration_seconds(e.duration),
-            thumb: e.thumbnail,
+            thumb,
         });
     }
     results
@@ -1331,7 +1344,7 @@ fn parse_album_json(out: &[u8]) -> Result<AcquireAlbum> {
             album.artist = first_non_empty(&[&e.artist, &e.channel, &e.uploader]);
         }
         if album.thumb.is_empty() && !e.id.is_empty() {
-            album.thumb = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", e.id);
+            album.thumb = video_thumb(&e.id);
         }
         let d = duration_seconds(e.duration);
         album.duration_sec += d;
@@ -1699,6 +1712,22 @@ mod tests {
         }
         let (ids, _) = album_ids_and_seed(dump.as_bytes(), 3);
         assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn a_flat_search_hit_without_a_thumbnail_still_has_a_picture() {
+        // As `yt-dlp --flat-playlist --dump-json ytsearch1:...` answers.
+        let out = br#"{"id":"MYxAiK6VnXw","title":"Ms. Jackson","thumbnails":[{"url":"https://i.ytimg.com/vi/MYxAiK6VnXw/hq720.jpg?sqp=x"}],"duration":271.0}"#;
+        let hits = parse_search_entries(out, 3);
+        assert_eq!(
+            hits[0].thumb,
+            "https://i.ytimg.com/vi/MYxAiK6VnXw/hqdefault.jpg"
+        );
+        let out = br#"{"id":"MYxAiK6VnXw","title":"Ms. Jackson","thumbnail":"https://i.ytimg.com/given.jpg"}"#;
+        assert_eq!(
+            parse_search_entries(out, 3)[0].thumb,
+            "https://i.ytimg.com/given.jpg"
+        );
     }
 
     #[test]

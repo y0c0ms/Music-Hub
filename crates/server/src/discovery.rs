@@ -273,10 +273,10 @@ pub async fn like(
                 return swipe(
                     false,
                     "kept",
-                    &format!("kept the file but could not save the verdict: {e}"),
+                    &format!("Kept the file but could not save the verdict: {e}"),
                 );
             }
-            swipe(true, "kept", "kept in your library")
+            swipe(true, "kept", "Kept in your library")
         }
         "candidate" => {
             if !mh_media::acquire::valid_source_id(&req.id) {
@@ -297,7 +297,7 @@ pub async fn like(
                     {
                         tracing::warn!(source = %req.id, error = %e, "discovery could not record like");
                     }
-                    swipe(true, "queued", &format!("downloading {}", job.title))
+                    swipe(true, "queued", &format!("Downloading {}", job.title))
                 }
                 Err(msg) => swipe(false, "queued", &msg),
             }
@@ -327,7 +327,7 @@ pub async fn dislike(
                     &format!("could not save the verdict: {e}"),
                 );
             }
-            swipe(true, "skipped", "won't suggest that again")
+            swipe(true, "skipped", "Won't suggest that again")
         }
         "owned" => delete_owned(&app, session.user_id, &req.id)
             .await
