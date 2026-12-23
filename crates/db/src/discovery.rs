@@ -346,8 +346,9 @@ pub async fn set_artist_channel(
 /// `is_single_known` says whether `is_single` was actually derived: a row
 /// written before v116 carries the column default, which `cache_hit_is_complete`
 /// reads as "the kind is not known", sending it back through the resolve.
-/// `track_count` is the number of tracks the resolve found, 0 for a rejection;
-/// it is what lets a warm sweep judge album ownership without the tracklist.
+/// `tracks` is the tracklist the resolve found, empty for a rejection; it is what
+/// lets a warm sweep judge album ownership, and recognise a single that is
+/// already on an album, without resolving the playlist again.
 ///
 /// # Errors
 /// Returns [`DbError`] if the query fails.
@@ -361,18 +362,19 @@ pub async fn mark_playlist_checked(
     cover: &str,
     is_single: bool,
     is_single_known: bool,
-    track_count: usize,
+    tracks: &[String],
 ) -> Result<(), DbError> {
     sqlx::query(
         "INSERT INTO checked_release_playlists \
          (playlist_id, artist_key, release_date, dated, cover, is_single, is_single_known, \
-          track_count) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+          track_count, tracks) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (playlist_id) DO UPDATE SET artist_key = EXCLUDED.artist_key, \
            release_date = EXCLUDED.release_date, dated = EXCLUDED.dated, \
            cover = EXCLUDED.cover, is_single = EXCLUDED.is_single, \
            is_single_known = EXCLUDED.is_single_known, \
-           track_count = EXCLUDED.track_count, last_seen = now()",
+           track_count = EXCLUDED.track_count, tracks = EXCLUDED.tracks, \
+           last_seen = now()",
     )
     .bind(playlist_id)
     .bind(artist_key)
@@ -381,7 +383,8 @@ pub async fn mark_playlist_checked(
     .bind(cover)
     .bind(is_single)
     .bind(is_single_known)
-    .bind(i32::try_from(track_count).unwrap_or(i32::MAX))
+    .bind(i32::try_from(tracks.len()).unwrap_or(i32::MAX))
+    .bind(tracks)
     .execute(pool)
     .await?;
     Ok(())
@@ -410,6 +413,8 @@ pub struct CheckedPlaylist {
     pub is_single_known: bool,
     /// How many tracks the resolve found; 0 when not recorded. See migration 0011.
     pub track_count: usize,
+    /// The tracklist itself; empty when not recorded. See migration 0012.
+    pub tracks: Vec<String>,
     /// Examined within [`REJECTION_RECHECK_DAYS`], so a rejection still stands.
     pub recently_checked: bool,
 }
@@ -432,9 +437,22 @@ pub const REJECTION_RECHECK_DAYS: i32 = 7;
 /// # Errors
 /// Returns [`DbError`] if the query fails.
 pub async fn checked_playlists(pool: &PgPool) -> Result<HashMap<String, CheckedPlaylist>, DbError> {
-    let rows = sqlx::query_as::<_, (String, String, bool, String, bool, bool, i32, bool)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            bool,
+            String,
+            bool,
+            bool,
+            i32,
+            Vec<String>,
+            bool,
+        ),
+    >(
         "SELECT playlist_id, release_date, dated, cover, is_single, is_single_known, \
-                track_count, last_seen > now() - make_interval(days => $1) \
+                track_count, tracks, last_seen > now() - make_interval(days => $1) \
          FROM checked_release_playlists",
     )
     .bind(REJECTION_RECHECK_DAYS)
@@ -443,7 +461,17 @@ pub async fn checked_playlists(pool: &PgPool) -> Result<HashMap<String, CheckedP
     Ok(rows
         .into_iter()
         .map(
-            |(id, release_date, dated, cover, is_single, is_single_known, n, recently_checked)| {
+            |(
+                id,
+                release_date,
+                dated,
+                cover,
+                is_single,
+                is_single_known,
+                n,
+                tracks,
+                recently_checked,
+            )| {
                 (
                     id,
                     CheckedPlaylist {
@@ -453,6 +481,7 @@ pub async fn checked_playlists(pool: &PgPool) -> Result<HashMap<String, CheckedP
                         is_single,
                         is_single_known,
                         track_count: usize::try_from(n).unwrap_or(0),
+                        tracks,
                         recently_checked,
                     },
                 )
@@ -577,6 +606,44 @@ mod tests {
             .unwrap();
         sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_checked_playlist_keeps_its_songs() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let id = format!("OLAK5uy_{}", Uuid::new_v4().simple());
+        let songs = vec!["Comuna".to_owned(), "Camaleão".to_owned()];
+        mark_playlist_checked(
+            &pool,
+            &id,
+            "k",
+            "2026-12-07",
+            true,
+            "c",
+            false,
+            true,
+            &songs,
+        )
+        .await
+        .unwrap();
+        let got = checked_playlists(&pool).await.unwrap().remove(&id).unwrap();
+        assert_eq!(got.tracks, songs);
+        assert_eq!(got.track_count, 2);
+        assert!(got.recently_checked);
+
+        // Rejecting it later forgets them, so nothing is matched against stale songs.
+        mark_playlist_checked(&pool, &id, "k", "", false, "", false, false, &[])
+            .await
+            .unwrap();
+        let got = checked_playlists(&pool).await.unwrap().remove(&id).unwrap();
+        assert!(got.tracks.is_empty());
+        sqlx::query("DELETE FROM checked_release_playlists WHERE playlist_id = $1")
+            .bind(&id)
             .execute(&pool)
             .await
             .unwrap();

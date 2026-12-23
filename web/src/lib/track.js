@@ -39,6 +39,23 @@ export function subtitleFor(track) {
  */
 export const removedIds = writable(new Set());
 
+/**
+ * Songs starred or unstarred in this session: id -> starred.
+ *
+ * Same reason as `removedIds`: a song is usually on screen in several lists, each
+ * with its own copy, so a star tapped in one of them left the others - and the
+ * player - showing the old answer. Every star is drawn through `isStarred`.
+ */
+export const starOverrides = writable(new Map());
+
+export function markStarred(id, starred) {
+  starOverrides.update((m) => new Map(m).set(id, starred));
+}
+
+/** Whether to draw a track as starred: this session's answer, else the server's. */
+export const isStarred = (track, overrides) =>
+  !!track && (overrides.has(track.id) ? overrides.get(track.id) : !!track.starred);
+
 export function markRemoved(id) {
   removedIds.update((s) => new Set(s).add(id));
 }

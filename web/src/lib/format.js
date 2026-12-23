@@ -12,6 +12,17 @@ export function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+/**
+ * What an artist has here. Many have only loose songs, so counting albums alone
+ * labelled 166 artists "0 albums" beside a page full of their music.
+ */
+export function artistCounts(artist) {
+  const parts = [];
+  if (artist.albumCount) parts.push(plural(artist.albumCount, 'album', 'albums'));
+  if (artist.songCount) parts.push(plural(artist.songCount, 'song', 'songs'));
+  return parts.join(' · ');
+}
+
 // Compact popularity, e.g. "7.6M plays". The precise figure is noise at the size
 // this renders, and the useful fact is the order of magnitude that ranks two
 // near-identical audiobook uploads against each other.

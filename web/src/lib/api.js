@@ -50,6 +50,16 @@ async function body(res) {
 const REQUEST_TIMEOUT_MS = 8000;
 
 /**
+ * For calls the server can only answer by asking YouTube or another source
+ * first. They take 5 to 20 seconds when all is well, so the ordinary deadline
+ * cut every one of them off: Explore, Complete album, album and audiobook search
+ * all said "Cannot reach the server", and because the server drops the work when
+ * the client leaves, a release tapped for download was never queued. The server
+ * gives up on a source by itself; this only has to outlast that.
+ */
+const SOURCE_TIMEOUT_MS = 90000;
+
+/**
  * Boot asks whether there is a server at all, and the answer decides between
  * the app and the offline screen. It gets a shorter fuse: waiting 8s behind a
  * spinner before offering the music already on the device is itself the bug.
@@ -126,7 +136,6 @@ export const me = (opts) => request('/api/me', opts);
 export const link = (username, password) =>
   request('/api/link', { method: 'POST', json: { username, password } });
 
-export const unlink = () => request('/api/link', { method: 'DELETE' });
 
 export async function logout() {
   try {
@@ -240,7 +249,10 @@ export const search = (q, signal) => request(`/api/search?q=${encodeURIComponent
  * @returns {Promise<Array<{sourceId,title,artist,duration,thumb}>>}
  */
 export const acquireSearch = (q, signal, n = 8) =>
-  request(`/api/acquire/search?q=${encodeURIComponent(q)}&n=${n}`, { signal });
+  request(`/api/acquire/search?q=${encodeURIComponent(q)}&n=${n}`, {
+    signal,
+    timeoutMs: SOURCE_TIMEOUT_MS,
+  });
 
 /**
  * Whole albums from YouTube Music, which a plain video search cannot find - it
@@ -251,7 +263,10 @@ export const acquireSearch = (q, signal, n = 8) =>
  * @returns {Promise<Array<{playlistId,title,artist,trackCount,thumb,tracks}>>}
  */
 export const acquireAlbums = (q, signal, n = 8) =>
-  request(`/api/acquire/albums?q=${encodeURIComponent(q)}&n=${n}`, { signal });
+  request(`/api/acquire/albums?q=${encodeURIComponent(q)}&n=${n}`, {
+    signal,
+    timeoutMs: SOURCE_TIMEOUT_MS,
+  });
 
 /** Server validates sourceId against ^[\w-]{5,20}$ and answers 202 with the Job. */
 export const acquire = (item) =>
@@ -270,7 +285,9 @@ export const jobs = () => request('/api/acquire/jobs');
 
 /** For a library album, the online album that completes it and its missing tracks. */
 export const albumMissing = (albumId) =>
-  request(`/api/acquire/album-missing?albumId=${encodeURIComponent(albumId)}`);
+  request(`/api/acquire/album-missing?albumId=${encodeURIComponent(albumId)}`, {
+    timeoutMs: SOURCE_TIMEOUT_MS,
+  });
 
 // --- audiobooks --------------------------------------------------------------
 //
@@ -286,7 +303,10 @@ export const books = () => request('/api/books');
  * @returns {Promise<Array<{source,id,title,author,durationSec,chapters,thumb,detail}>>}
  */
 export const booksSearch = (q, signal, n = 15) =>
-  request(`/api/books/search?q=${encodeURIComponent(q)}&n=${n}`, { signal });
+  request(`/api/books/search?q=${encodeURIComponent(q)}&n=${n}`, {
+    signal,
+    timeoutMs: SOURCE_TIMEOUT_MS,
+  });
 
 /** Queue a book download. Takes a whole search result; the server reads what it needs. */
 export const booksGet = (result) => request('/api/books/get', { method: 'POST', json: result });
@@ -296,7 +316,11 @@ export const booksJobs = () => request('/api/books/jobs');
 
 /** The contents of one search result: [{title,startSec,endSec}], fetched on demand. */
 export const booksChapters = (result) =>
-  request('/api/books/chapters', { method: 'POST', json: result });
+  request('/api/books/chapters', {
+    method: 'POST',
+    json: result,
+    timeoutMs: SOURCE_TIMEOUT_MS,
+  });
 
 /** The book plus its ordered chapters. */
 export const book = (id) => request(`/api/books/${encodeURIComponent(id)}`);
@@ -321,10 +345,12 @@ export const deleteBook = (id) =>
 
 // --- discovery ----------------------------------------------------------------
 
-export const deck = (n = 20) => request(`/api/discovery/deck?n=${n}`);
+export const deck = (n = 20) =>
+  request(`/api/discovery/deck?n=${n}`, { timeoutMs: SOURCE_TIMEOUT_MS });
 
 /** Recent releases from artists you listen to (ListenBrainz), minus what you own. */
-export const newReleases = () => request('/api/discovery/new-releases');
+export const newReleases = () =>
+  request('/api/discovery/new-releases', { timeoutMs: SOURCE_TIMEOUT_MS });
 
 /**
  * Enqueue a New Releases row. `mbid` is the release's own YouTube Music
@@ -334,11 +360,13 @@ export const newReleases = () => request('/api/discovery/new-releases');
 export const acquireRelease = (rel) =>
   request('/api/discovery/acquire-release', {
     method: 'POST',
+    timeoutMs: SOURCE_TIMEOUT_MS,
     json: {
       artist: rel.artist,
       title: rel.title,
       kind: rel.kind || '',
-      playlistId: String(rel.mbid || '').startsWith('OLAK5uy_') ? rel.mbid : '',
+      playlistId: releasePlaylist(rel),
+      mbid: releaseMbid(rel),
     },
   });
 
@@ -346,15 +374,23 @@ export const acquireRelease = (rel) =>
 export const releaseSource = (rel) =>
   request(
     `/api/discovery/release-source?artist=${encodeURIComponent(rel.artist)}&title=${encodeURIComponent(rel.title)}`,
+    { timeoutMs: SOURCE_TIMEOUT_MS },
   );
 
+/** A row's id is its playlist on YouTube Music, or else its MusicBrainz id. */
+const releaseMbid = (rel) => (releasePlaylist(rel) ? '' : rel.mbid || '');
+const releasePlaylist = (rel) => (String(rel.mbid || '').startsWith('OLAK5uy_') ? rel.mbid : '');
+
 /**
- * The tracklist of a release playlist, so a New Releases row can be opened and
- * picked apart before anything is downloaded. Resolved on the server, which
- * means it takes a few seconds the first time.
+ * The songs of an album in New Releases, so it can be opened and picked apart
+ * before anything is downloaded. Resolved on the server, which means it takes a
+ * few seconds. A row without a playlist of its own is looked up by name.
  */
-export const releaseAlbum = (listId) =>
-  request(`/api/acquire/album?list=${encodeURIComponent(listId)}`);
+export const releaseTracks = (rel) =>
+  request(
+    `/api/discovery/release-tracks?artist=${encodeURIComponent(rel.artist)}&title=${encodeURIComponent(rel.title)}&playlist=${encodeURIComponent(releasePlaylist(rel))}&mbid=${encodeURIComponent(releaseMbid(rel))}`,
+    { timeoutMs: SOURCE_TIMEOUT_MS },
+  );
 
 /** Record that the user is not interested in a release, so it stops appearing. */
 export const dismissRelease = (rel) =>
@@ -369,7 +405,8 @@ export const dismissRelease = (rel) =>
  * 200 with an empty object when the source will not give up its metadata - the
  * card is still usable without it.
  */
-export const sourceMeta = (id) => request(`/api/discovery/meta/${encodeURIComponent(id)}`);
+export const sourceMeta = (id) =>
+  request(`/api/discovery/meta/${encodeURIComponent(id)}`, { timeoutMs: SOURCE_TIMEOUT_MS });
 
 /** Title and artist ride along because a candidate like is what triggers the download. */
 const swipe = (verb, card) =>

@@ -12,6 +12,7 @@
   import * as saved from '../lib/saved.js';
   import * as api from '../lib/api.js';
   import { toast } from '../lib/toast.js';
+  import { notePlaylistsChanged } from '../lib/library-events.js';
   import Spinner from './Spinner.svelte';
 
   export let playlist = null;
@@ -80,6 +81,10 @@
   let busy = false;
   let loaded = null;
 
+  // Forget the playlist when the sheet closes. It used to be remembered, so a
+  // Delete armed and then dismissed was still armed the next time the sheet was
+  // opened on the same playlist, and one tap deleted it.
+  $: if (!playlist) loaded = null;
   $: if (playlist && loaded !== playlist.id) {
     loaded = playlist.id;
     name = playlist.name;
@@ -100,7 +105,7 @@
     busy = true;
     try {
       await api.renamePlaylist(playlist.id, next);
-      dispatch('renamed', { ...playlist, name: next });
+      notePlaylistsChanged();
       toast('Renamed', 'success');
       close();
     } catch (err) {
@@ -119,7 +124,7 @@
     busy = true;
     try {
       await api.deletePlaylist(playlist.id);
-      dispatch('deleted', playlist);
+      notePlaylistsChanged();
       toast(`Deleted “${playlist.name}”`, 'success');
       close();
     } catch (err) {
@@ -136,7 +141,7 @@
     class="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-end"
     on:click|self={close}
   >
-    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-950 p-4 pb-safe space-y-4">
+    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-950 p-4 pb-sheet space-y-4">
       <div class="flex items-start gap-3">
         <div class="min-w-0 flex-1">
           <p class="text-base font-semibold text-slate-100 break-words">{playlist.name}</p>

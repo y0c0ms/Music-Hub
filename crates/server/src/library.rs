@@ -159,7 +159,9 @@ pub async fn albums(
     let type_raw = q.kind.as_deref().unwrap_or("alphabeticalByName");
     let kind = AlbumSort::parse(type_raw)
         .ok_or_else(|| AppError::bad_request(format!("unknown album type: {type_raw}")))?;
-    let size = clamp(q.size.as_deref(), 100, 100, 500);
+    // No lower bound above 1. The app pages by 60 and stops at a page of another
+    // length, so answering 100 rows to a request for 60 hid every later album.
+    let size = clamp(q.size.as_deref(), 100, 1, 500);
     let offset = offset_of(q.offset.as_deref());
     let albums = browse::albums(
         &state.pool,
@@ -535,6 +537,23 @@ mod tests {
             username: "sam".to_owned(),
             display_name: "Sam".to_owned(),
         };
+        // A page is the size that was asked for: the app takes any other length to
+        // mean "no more albums", and 100 rows for 60 hid all the later ones.
+        let query = super::AlbumsQuery {
+            kind: None,
+            size: Some("1".to_owned()),
+            offset: Some("1".to_owned()),
+        };
+        let axum::Json(page) = super::albums(
+            axum::extract::State(state.clone()),
+            axum::Extension(session.clone()),
+            axum::extract::Query(query),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].name, "Beta Album");
+
         let axum::Json(v) = super::similar(
             axum::extract::State(state),
             axum::Extension(session),

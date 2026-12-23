@@ -10,6 +10,7 @@
   import { X, Plus, ListMusic, Check } from 'lucide-svelte';
   import * as api from '../lib/api.js';
   import { toast } from '../lib/toast.js';
+  import { notePlaylistsChanged } from '../lib/library-events.js';
   import Spinner from './Spinner.svelte';
 
   export let track = null;
@@ -23,8 +24,10 @@
   let newName = '';
   let loaded = null;
 
-  // Reload whenever a different track opens the sheet, so a playlist made
-  // moments ago on another track is already here.
+  // Reload every time the sheet opens, the same song included: remembering the
+  // last song across a close meant that a playlist just made from it was missing
+  // when the sheet was opened on it again.
+  $: if (!track) loaded = null;
   $: if (track && loaded !== track.id) {
     loaded = track.id;
     load();
@@ -54,6 +57,7 @@
     try {
       await api.addToPlaylist(pl.id, [track.id]);
       toast(`Added to ${pl.name}`, 'success');
+      notePlaylistsChanged();
       close();
     } catch (err) {
       toast(err.message || 'Could not add to that playlist', 'error');
@@ -71,6 +75,7 @@
       // never briefly empty if the second half fails.
       await api.createPlaylist(name, [track.id]);
       toast(`Added to ${name}`, 'success');
+      notePlaylistsChanged();
       close();
     } catch (err) {
       toast(err.message || 'Could not create the playlist', 'error');
@@ -86,7 +91,7 @@
     class="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-end"
     on:click|self={close}
   >
-    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-950 p-4 pb-safe space-y-3">
+    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-950 p-4 pb-sheet space-y-3">
       <div class="flex items-start gap-3">
         <div class="min-w-0 flex-1">
           <p class="text-base font-semibold text-slate-100">Add to playlist</p>

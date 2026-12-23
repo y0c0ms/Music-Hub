@@ -74,7 +74,7 @@
   >
     <div
       class="w-full max-h-[85dvh] overflow-y-auto overscroll-contain rounded-t-2xl
-             border-t border-slate-800 bg-slate-950 p-4 pb-safe space-y-4"
+             border-t border-slate-800 bg-slate-950 p-4 pb-sheet space-y-4"
     >
       <div class="flex items-start gap-3">
         <div class="min-w-0 flex-1">

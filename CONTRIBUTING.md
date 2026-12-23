@@ -59,7 +59,7 @@ Practical guidance:
 - Database tests run only when `DATABASE_URL` points at a live Postgres (CI
   always provides one). Locally they are skipped otherwise.
 - Web tests are plain Node scripts in `web/mock/` run through npm scripts
-  (`test:saved`, `test:album-state`, `test:bookmark`).
+  (`test:saved`, `test:album-state`, `test:bookmark`, `test:lists`, `test:api-timeout`).
 - Do not add tests that only restate the implementation or check that a value
   is non-empty.
 

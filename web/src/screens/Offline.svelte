@@ -37,7 +37,6 @@
       </div>
       <h1 class="mt-2 text-2xl font-semibold">Downloads</h1>
       <p class="mt-1 text-xs text-slate-500">
-        {$downloads.length}
         {plural($downloads.length, 'song', 'songs')} · {gb(used)} on this device
       </p>
 

@@ -31,7 +31,8 @@ const ALBUM_COLS: &str = "t.album_id AS id, max(t.album) AS name, \
         nullif((SELECT am.release_year FROM album_meta am WHERE am.album_id = t.album_id), 0), \
         0) AS year";
 
-const ARTIST_COLS: &str = "a.id AS id, a.name AS name, count(DISTINCT t.album_id) AS album_count";
+const ARTIST_COLS: &str = "a.id AS id, a.name AS name, \
+    count(DISTINCT t.album_id) AS album_count, count(DISTINCT t.id) AS song_count";
 
 // ------------------------------------------------------------------ row types
 
@@ -99,6 +100,7 @@ struct ArtistRow {
     id: Uuid,
     name: String,
     album_count: i64,
+    song_count: i64,
 }
 
 impl ArtistRow {
@@ -109,6 +111,7 @@ impl ArtistRow {
             id,
             name: self.name,
             album_count: i32::try_from(self.album_count).unwrap_or(i32::MAX),
+            song_count: i32::try_from(self.song_count).unwrap_or(i32::MAX),
             cover_url,
         }
     }
@@ -252,15 +255,25 @@ impl AlbumSort {
     }
 }
 
-/// The `HAVING` clause (empty unless `Starred`) and `ORDER BY` expression for an
-/// album sort. Appended after `GROUP BY t.album_id`, before `LIMIT $3 OFFSET $4`.
+/// The `HAVING` clause (often empty) and `ORDER BY` expression for an
+/// album sort. Appended after `GROUP BY t.album_id`, before `LIMIT $3 OFFSET $4`,
+/// with the album id as the last sort key: without it, albums that tie can move
+/// between pages and one is shown twice while another is never shown.
 const fn album_sort_sql(kind: AlbumSort) -> (&'static str, &'static str) {
     match kind {
         AlbumSort::AlphabeticalByName => ("", "lower(max(t.album))"),
         // Same rule as the songs list: a re-tag must not make an album "new".
         AlbumSort::Newest => ("", "max(LEAST(t.created_at, t.mtime)) DESC NULLS LAST"),
-        AlbumSort::Frequent => ("", "sum(coalesce(ann.play_count, 0)) DESC"),
-        AlbumSort::Recent => ("", "max(ann.last_played_at) DESC NULLS LAST"),
+        // Only what was played, as the song lists do: an album nobody has opened is
+        // not "recently played", however far down the list it stands.
+        AlbumSort::Frequent => (
+            " HAVING sum(coalesce(ann.play_count, 0)) > 0",
+            "sum(coalesce(ann.play_count, 0)) DESC",
+        ),
+        AlbumSort::Recent => (
+            " HAVING max(ann.last_played_at) IS NOT NULL",
+            "max(ann.last_played_at) DESC",
+        ),
         AlbumSort::Random => ("", "random()"),
         AlbumSort::Starred => (
             " HAVING bool_or(coalesce(ann.starred, false))",
@@ -536,7 +549,7 @@ pub async fn albums(
          JOIN libraries l ON l.id = t.library_id \
          LEFT JOIN annotations ann ON ann.item_id = t.id AND ann.user_id = $1 \
          WHERE (l.kind = 'shared' OR l.owner = $2) AND t.album_id IS NOT NULL AND NOT t.is_book \
-         GROUP BY t.album_id{having} ORDER BY {order} LIMIT $3 OFFSET $4"
+         GROUP BY t.album_id{having} ORDER BY {order}, t.album_id LIMIT $3 OFFSET $4"
     );
     let rows = sqlx::query_as::<_, AlbumRow>(&sql)
         .bind(user_id)
@@ -867,10 +880,49 @@ async fn starred_artists(
 
 // ------------------------------------------------------------------ search
 
+/// A search box entry as `ILIKE` patterns.
+struct Terms {
+    /// One `%word%` per word. All must match, each in any column, which is what
+    /// lets "radiohead creep" find a song: no single column holds both words.
+    words: Vec<String>,
+    /// The whole entry at the start of a name, for ranking.
+    prefix: String,
+    /// The whole entry anywhere in a name, for ranking.
+    phrase: String,
+}
+
+impl Terms {
+    fn new(query: &str) -> Self {
+        let q = like_escape(query.trim());
+        Self {
+            words: q.split_whitespace().map(|w| format!("%{w}%")).collect(),
+            prefix: format!("{q}%"),
+            phrase: format!("%{q}%"),
+        }
+    }
+}
+
+/// Take `%`, `_` and `\` literally in a `LIKE` pattern.
+fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How alike a misspelt entry and a name must be, on `pg_trgm`'s 0 to 1 scale.
+/// "emicda" against "Emicida" is 0.57; unrelated names stay under 0.3.
+const TYPO_SIMILARITY: f32 = 0.45;
+
 /// Library-only search over tracks, derived albums, and derived artists.
 ///
 /// An empty query returns empty lists; `acquirable` is always empty (that route
-/// is owned by the acquire package). Matches are case-insensitive substrings.
+/// is owned by the acquire package). Case and accents are ignored and words may be
+/// partial. When nothing matches as typed, close spellings are tried.
 ///
 /// # Errors
 /// Returns [`DbError`] if a query fails.
@@ -881,43 +933,114 @@ pub async fn search(
     query: &str,
     n: i64,
 ) -> Result<SearchResults, DbError> {
-    if query.is_empty() {
+    let terms = Terms::new(query);
+    if terms.words.is_empty() {
         return Ok(SearchResults::default());
     }
-    let pat = format!("%{query}%");
-    let tracks = search_tracks(pool, user_id, username, &pat, n).await?;
-    let albums = search_albums(pool, username, &pat, n).await?;
-    let artists = search_artists(pool, username, &pat, n).await?;
-    Ok(SearchResults {
-        tracks,
-        albums,
-        artists,
+    let mut out = SearchResults {
+        tracks: search_tracks(pool, user_id, username, &terms, n).await?,
+        albums: search_albums(pool, username, &terms, n).await?,
+        artists: search_artists(pool, username, &terms, n).await?,
         acquirable: Vec::new(),
-    })
+    };
+    if out.tracks.is_empty() && out.albums.is_empty() && out.artists.is_empty() {
+        out.tracks = similar_tracks(pool, user_id, username, query.trim(), n).await?;
+        out.artists = similar_artists(pool, username, query.trim(), n).await?;
+    }
+    Ok(out)
 }
 
 async fn search_tracks(
     pool: &PgPool,
     user_id: Uuid,
     username: &str,
-    pat: &str,
+    terms: &Terms,
     n: i64,
 ) -> Result<Vec<Track>, DbError> {
+    // Titles that match come before songs matched by their artist or album, and a
+    // played song before one that never was. There used to be no order at all, so
+    // which 20 of an artist's songs came back was up to the database.
     let sql = format!(
         "SELECT {TRACK_COLS} FROM tracks t \
          JOIN libraries l ON l.id = t.library_id \
          LEFT JOIN annotations ann ON ann.item_id = t.id AND ann.user_id = $1 \
          WHERE (l.kind = 'shared' OR l.owner = $2) AND NOT t.is_book \
-           AND (f_unaccent(t.title) ILIKE f_unaccent($3) OR f_unaccent(t.artist) ILIKE f_unaccent($3) OR f_unaccent(t.album) ILIKE f_unaccent($3)) LIMIT $4"
+           AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) AS w(pat) WHERE NOT ( \
+                f_unaccent(t.title) ILIKE f_unaccent(w.pat) \
+                OR f_unaccent(t.artist) ILIKE f_unaccent(w.pat) \
+                OR f_unaccent(t.album) ILIKE f_unaccent(w.pat))) \
+         ORDER BY (f_unaccent(t.title) ILIKE f_unaccent($4)) DESC, \
+                  (f_unaccent(t.title) ILIKE f_unaccent($5)) DESC, \
+                  coalesce(ann.play_count, 0) DESC, lower(t.title), t.id \
+         LIMIT $6"
     );
     let rows = sqlx::query_as::<_, TrackRow>(&sql)
         .bind(user_id)
         .bind(username)
-        .bind(pat)
+        .bind(&terms.words)
+        .bind(&terms.prefix)
+        .bind(&terms.phrase)
         .bind(n)
         .fetch_all(pool)
         .await?;
     Ok(rows.into_iter().map(TrackRow::into_model).collect())
+}
+
+/// Songs whose title or artist is spelt almost like the query, closest first.
+async fn similar_tracks(
+    pool: &PgPool,
+    user_id: Uuid,
+    username: &str,
+    query: &str,
+    n: i64,
+) -> Result<Vec<Track>, DbError> {
+    let sql = format!(
+        "SELECT * FROM (SELECT {TRACK_COLS}, greatest( \
+                similarity(f_unaccent(lower($3)), f_unaccent(lower(t.title))), \
+                similarity(f_unaccent(lower($3)), f_unaccent(lower(t.artist)))) AS near \
+             FROM tracks t \
+             JOIN libraries l ON l.id = t.library_id \
+             LEFT JOIN annotations ann ON ann.item_id = t.id AND ann.user_id = $1 \
+             WHERE (l.kind = 'shared' OR l.owner = $2) AND NOT t.is_book) s \
+         WHERE near >= $4 ORDER BY near DESC, lower(title), id LIMIT $5"
+    );
+    let rows = sqlx::query_as::<_, TrackRow>(&sql)
+        .bind(user_id)
+        .bind(username)
+        .bind(query)
+        .bind(TYPO_SIMILARITY)
+        .bind(n)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(TrackRow::into_model).collect())
+}
+
+/// Artists whose name is spelt almost like the query, closest first.
+async fn similar_artists(
+    pool: &PgPool,
+    username: &str,
+    query: &str,
+    n: i64,
+) -> Result<Vec<Artist>, DbError> {
+    let sql = format!(
+        "SELECT {ARTIST_COLS} FROM artists a \
+         JOIN track_artists ta ON ta.artist_id = a.id \
+         JOIN tracks t ON t.id = ta.track_id \
+         JOIN libraries l ON l.id = t.library_id \
+         WHERE (l.kind = 'shared' OR l.owner = $1) AND NOT t.is_book \
+           AND similarity(f_unaccent(lower($2)), f_unaccent(lower(a.name))) >= $3 \
+         GROUP BY a.id \
+         ORDER BY similarity(f_unaccent(lower($2)), f_unaccent(lower(a.name))) DESC, a.id \
+         LIMIT $4"
+    );
+    let rows = sqlx::query_as::<_, ArtistRow>(&sql)
+        .bind(username)
+        .bind(query)
+        .bind(TYPO_SIMILARITY)
+        .bind(n)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(ArtistRow::into_model).collect())
 }
 
 /// `(artist, title)` for every track matching `query`, across the WHOLE library.
@@ -1023,7 +1146,7 @@ mod owned_tests {
 async fn search_albums(
     pool: &PgPool,
     username: &str,
-    pat: &str,
+    terms: &Terms,
     n: i64,
 ) -> Result<Vec<Album>, DbError> {
     let sql = format!(
@@ -1031,13 +1154,17 @@ async fn search_albums(
          JOIN libraries l ON l.id = t.library_id \
          WHERE (l.kind = 'shared' OR l.owner = $1) AND t.album_id IS NOT NULL AND NOT t.is_book \
          GROUP BY t.album_id \
-         HAVING f_unaccent(max(t.album)) ILIKE f_unaccent($2) \
-             OR f_unaccent(coalesce(nullif(max(t.album_artist), ''), max(t.artist))) ILIKE f_unaccent($2) \
-         ORDER BY lower(max(t.album)) LIMIT $3"
+         HAVING NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS w(pat) WHERE NOT ( \
+                f_unaccent(max(t.album)) ILIKE f_unaccent(w.pat) \
+                OR f_unaccent(coalesce(nullif(max(t.album_artist), ''), max(t.artist))) \
+                   ILIKE f_unaccent(w.pat))) \
+         ORDER BY (f_unaccent(max(t.album)) ILIKE f_unaccent($3)) DESC, \
+                  lower(max(t.album)), t.album_id LIMIT $4"
     );
     let rows = sqlx::query_as::<_, AlbumRow>(&sql)
         .bind(username)
-        .bind(pat)
+        .bind(&terms.words)
+        .bind(&terms.phrase)
         .bind(n)
         .fetch_all(pool)
         .await?;
@@ -1047,7 +1174,7 @@ async fn search_albums(
 async fn search_artists(
     pool: &PgPool,
     username: &str,
-    pat: &str,
+    terms: &Terms,
     n: i64,
 ) -> Result<Vec<Artist>, DbError> {
     let sql = format!(
@@ -1057,11 +1184,13 @@ async fn search_artists(
          JOIN libraries l ON l.id = t.library_id \
          WHERE (l.kind = 'shared' OR l.owner = $1) AND NOT t.is_book \
            AND f_unaccent(a.name) ILIKE f_unaccent($2) \
-         GROUP BY a.id ORDER BY lower(a.name) LIMIT $3"
+         GROUP BY a.id \
+         ORDER BY (f_unaccent(a.name) ILIKE f_unaccent($3)) DESC, lower(a.name), a.id LIMIT $4"
     );
     let rows = sqlx::query_as::<_, ArtistRow>(&sql)
         .bind(username)
-        .bind(pat)
+        .bind(&terms.phrase)
+        .bind(&terms.prefix)
         .bind(n)
         .fetch_all(pool)
         .await?;
@@ -1166,12 +1295,17 @@ pub async fn cover_track_id(pool: &PgPool, id: Uuid) -> Result<Option<(Uuid, Str
     // Returns the PATH as well as the id, so the handler can re-extract a cover
     // whose cached file has gone missing. Without the path the cache could only
     // be filled by a full rescan, which made a wiped cache permanent.
+    //
+    // `t.artist_id` is the whole credit ("A, B"), so an artist who is only ever
+    // credited beside others is found through `track_artists`. Without that they
+    // had no picture, next to songs that all have one.
     let track = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT t.id, t.abs_path FROM tracks t \
          WHERE t.has_cover AND ( \
              t.id = $1 OR t.album_id = $1 OR t.artist_id = $1 \
+             OR t.id IN (SELECT track_id FROM track_artists WHERE artist_id = $1) \
              OR t.id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id = $1)) \
-         ORDER BY (t.id = $1) DESC LIMIT 1",
+         ORDER BY (t.id = $1) DESC, (t.artist_id = $1) DESC, t.id LIMIT 1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1455,6 +1589,189 @@ mod tests {
         };
         upsert_track(pool, &track).await.unwrap();
         set_track_artists(pool, id, artist).await.unwrap();
+    }
+
+    /// A library of its own for one test, invisible to every other user.
+    async fn private_library(pool: &PgPool, owner: &str) -> i32 {
+        get_or_create_library(pool, &format!("/u-{owner}"), owner, "user", owner)
+            .await
+            .unwrap()
+    }
+
+    async fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        PgPoolOptions::new().connect(&url).await.ok()
+    }
+
+    #[test]
+    fn like_wildcards_are_searched_for_literally() {
+        assert_eq!(like_escape("100%_a\\b"), "100\\%\\_a\\\\b");
+    }
+
+    #[tokio::test]
+    async fn search_matches_artist_and_title_together_titles_first() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let me = format!("u{}", Uuid::new_v4().simple());
+        let lib = private_library(&pool, &me).await;
+        let user = Uuid::new_v4();
+        for (title, artist, album) in [
+            ("Creep", "Zqradiohead", "Pablo Honey"),
+            ("Anyone Can Play", "Zqradiohead", "Pablo Honey"),
+            ("Talk About Zqradiohead", "Someone Else", "Other"),
+            ("100% Zqpure", "Someone Else", "Other"),
+            ("1000 Zqpure", "Someone Else", "Other"),
+        ] {
+            seed_named(&pool, lib, Uuid::new_v4(), title, artist, album).await;
+        }
+        let titles = |r: &SearchResults| -> Vec<String> {
+            r.tracks.iter().map(|t| t.title.clone()).collect()
+        };
+
+        // No single column holds both words, so this used to find nothing.
+        let r = search(&pool, user, &me, "zqradiohead creep", 20)
+            .await
+            .unwrap();
+        assert_eq!(titles(&r), vec!["Creep"]);
+        let r = search(&pool, user, &me, "honey zqradiohead", 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.albums.len(),
+            1,
+            "artist and album together find the album"
+        );
+
+        // A song named for the word comes before songs merely by that artist.
+        let r = search(&pool, user, &me, "zqradiohead", 20).await.unwrap();
+        assert_eq!(
+            titles(&r),
+            vec!["Talk About Zqradiohead", "Anyone Can Play", "Creep"]
+        );
+
+        // '%' is a character here, not "anything".
+        let r = search(&pool, user, &me, "100% zqpure", 20).await.unwrap();
+        assert_eq!(titles(&r), vec!["100% Zqpure"]);
+    }
+
+    #[tokio::test]
+    async fn search_tries_close_spellings_only_when_nothing_matches() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let me = format!("u{}", Uuid::new_v4().simple());
+        let lib = private_library(&pool, &me).await;
+        let user = Uuid::new_v4();
+        seed_named(
+            &pool,
+            lib,
+            Uuid::new_v4(),
+            "Libre",
+            "Zqemicida",
+            "Zqamarelo",
+        )
+        .await;
+        let r = search(&pool, user, &me, "zqemicda", 20).await.unwrap();
+        assert!(r.artists.iter().any(|a| a.name == "Zqemicida"));
+        assert!(r.tracks.iter().any(|t| t.title == "Libre"));
+        let r = search(&pool, user, &me, "completely different", 20)
+            .await
+            .unwrap();
+        assert!(!r.artists.iter().any(|a| a.name == "Zqemicida"));
+    }
+
+    #[tokio::test]
+    async fn album_pages_cover_every_album_once_and_played_sorts_only_the_played() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let me = format!("u{}", Uuid::new_v4().simple());
+        let lib = private_library(&pool, &me).await;
+        let user = crate::users::upsert(&pool, &me, &me, "Pager")
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..7 {
+            let id = Uuid::new_v4();
+            // One name for all of them: every sort key ties, the worst case.
+            seed_named(&pool, lib, id, "Song", &format!("Artist {i}"), "Zq Same").await;
+            sqlx::query("UPDATE tracks SET album_id = $1 WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            ids.push(id.to_string());
+        }
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = albums(&pool, user, &me, AlbumSort::AlphabeticalByName, 3, offset)
+                .await
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            offset += 3;
+            seen.extend(
+                page.into_iter()
+                    .filter(|a| a.name == "Zq Same")
+                    .map(|a| a.id),
+            );
+        }
+        seen.sort();
+        ids.sort();
+        assert_eq!(seen, ids);
+
+        let played = Uuid::parse_str(&ids[0]).unwrap();
+        assert!(crate::mutate::scrobble(&pool, user, played).await.unwrap());
+        for sort in [AlbumSort::Frequent, AlbumSort::Recent] {
+            let got = albums(&pool, user, &me, sort, 500, 0).await.unwrap();
+            assert_eq!(got.len(), 1, "{sort:?} listed an album nobody played");
+            assert_eq!(got[0].id, ids[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_artist_credited_beside_others_has_a_picture() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let me = format!("u{}", Uuid::new_v4().simple());
+        let lib = private_library(&pool, &me).await;
+        let (guest, id) = (format!("Guest {me}"), Uuid::new_v4());
+        seed_named(&pool, lib, id, "Duet", &format!("Main {me}, {guest}"), "x").await;
+        sqlx::query("UPDATE tracks SET has_cover = true WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let found = cover_track_id(&pool, mh_core::ids::artist_id(&guest))
+            .await
+            .unwrap();
+        assert_eq!(found.map(|(track, _)| track), Some(id));
+    }
+
+    #[tokio::test]
+    async fn an_artist_with_loose_songs_only_has_a_song_count() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let me = format!("u{}", Uuid::new_v4().simple());
+        let lib = private_library(&pool, &me).await;
+        let artist = format!("Solo {me}");
+        for title in ["One", "Two"] {
+            let id = Uuid::new_v4();
+            seed_named(&pool, lib, id, title, &artist, "x").await;
+            sqlx::query("UPDATE tracks SET album = '', album_id = NULL WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let got = artists(&pool, &me).await.unwrap();
+        let a = got.iter().find(|a| a.name == artist).unwrap();
+        assert_eq!((a.album_count, a.song_count), (0, 2));
     }
 
     #[tokio::test]
