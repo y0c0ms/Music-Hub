@@ -52,6 +52,8 @@ const NEW_RELEASE_DAYS: i64 = 120;
 pub struct Discovery {
     config: Arc<Config>,
     http: reqwest::Client,
+    /// [`MB_BASE`], except in a test.
+    mb_base: String,
 }
 
 /// The client for the third-party music APIs (ListenBrainz, MusicBrainz,
@@ -71,7 +73,25 @@ impl Discovery {
         Self {
             config,
             http: https_only_client(),
+            mb_base: MB_BASE.to_owned(),
         }
+    }
+
+    /// Discovery that asks a stand-in for MusicBrainz on localhost.
+    #[cfg(test)]
+    pub(crate) fn with_musicbrainz(config: Arc<Config>, mb_base: String) -> Self {
+        Self {
+            config,
+            http: reqwest::Client::new(),
+            mb_base,
+        }
+    }
+
+    /// A MusicBrainz request for a path below its API root.
+    fn musicbrainz(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .get(format!("{}/{path}", self.mb_base))
+            .header(header::USER_AGENT, MB_USER_AGENT)
     }
 
     fn abs_prefix(&self) -> String {
@@ -574,12 +594,7 @@ async fn find_release(
     // and the row does not say which; asking for the wrong one finds nothing.
     let mut songs = Vec::new();
     for path in [group_tracklist_path(mbid), release_tracklist_path(mbid)] {
-        let request = app
-            .discovery
-            .http
-            .get(format!("{MB_BASE}/{path}"))
-            .header(header::USER_AGENT, MB_USER_AGENT);
-        songs = musicbrainz(request, MB_BUSY_WAIT)
+        songs = musicbrainz(app.discovery.musicbrainz(&path), MB_BUSY_WAIT)
             .await
             .map(|body| parse_recordings(&body))
             .unwrap_or_default();
@@ -1182,7 +1197,7 @@ pub fn run_precompute(pool: mh_db::Pool, discovery: Arc<Discovery>) {
 }
 
 /// One sweep: rebuild every configured user's cached new releases.
-async fn precompute_once(
+pub(crate) async fn precompute_once(
     pool: &mh_db::Pool,
     discovery: &Discovery,
 ) -> Result<usize, mh_db::DbError> {
@@ -1227,7 +1242,7 @@ async fn precompute_once(
         }
         for artist in top_artists(pool, user_id).await {
             tokio::time::sleep(MB_RATE).await;
-            releases.extend(artist_new_releases(&discovery.http, &artist, &since, &today).await);
+            releases.extend(artist_new_releases(discovery, &artist, &since, &today).await);
         }
 
         // Third source: the artists' own YouTube channels. MusicBrainz and
@@ -1253,7 +1268,7 @@ async fn precompute_once(
         // One row per release, and no single that is on an album in the list.
         // Before the owned and dismissed filters on purpose: the songs of an album
         // the listener turned down must not come back one by one as singles.
-        fill_tracklists(&discovery.http, &mut releases).await;
+        fill_tracklists(discovery, &mut releases).await;
         let before_dedupe = releases.len();
         let releases = consolidate(releases);
         let dupe_dropped = before_dedupe - releases.len();
@@ -1330,15 +1345,13 @@ async fn precompute_once(
 /// share an artist with a listed single are looked up, at MusicBrainz's one
 /// request a second; a failed lookup leaves the album without a tracklist, so at
 /// worst its singles stay listed until the next night.
-async fn fill_tracklists(http: &reqwest::Client, releases: &mut [Release]) {
+async fn fill_tracklists(discovery: &Discovery, releases: &mut [Release]) {
     let wanted: Vec<usize> = (0..releases.len())
         .filter(|&i| needs_tracklist(&releases[i], releases))
         .collect();
     for i in wanted {
         tokio::time::sleep(MB_RATE).await;
-        let request = http
-            .get(format!("{MB_BASE}/{}", releases[i].tracklist_path))
-            .header(header::USER_AGENT, MB_USER_AGENT);
+        let request = discovery.musicbrainz(&releases[i].tracklist_path);
         let tracks = musicbrainz(request, MB_BUSY_WAIT)
             .await
             .map(|body| parse_recordings(&body))
@@ -1401,7 +1414,7 @@ async fn top_artists(pool: &mh_db::Pool, user_id: uuid::Uuid) -> Vec<String> {
 
 /// Recent release-groups from MusicBrainz for one artist (studio releases only).
 async fn artist_new_releases(
-    http: &reqwest::Client,
+    discovery: &Discovery,
     artist: &str,
     since: &str,
     today: &str,
@@ -1410,10 +1423,11 @@ async fn artist_new_releases(
         "artist:\"{}\" AND firstreleasedate:[{since} TO *]",
         lucene_escape(artist)
     );
-    let request = http
-        .get(format!("{MB_BASE}/release-group"))
-        .query(&[("query", query.as_str()), ("fmt", "json"), ("limit", "25")])
-        .header(header::USER_AGENT, MB_USER_AGENT);
+    let request = discovery.musicbrainz("release-group").query(&[
+        ("query", query.as_str()),
+        ("fmt", "json"),
+        ("limit", "25"),
+    ]);
     let Some(body) = musicbrainz(request, MB_BUSY_WAIT).await else {
         tracing::warn!(%artist, "new-releases: MusicBrainz did not answer");
         return Vec::new();

@@ -26,6 +26,8 @@ pub mod genre;
 pub mod internal;
 pub mod library;
 pub mod mutate;
+#[cfg(test)]
+mod new_releases_tests;
 pub mod playback;
 mod releases;
 pub mod scan;
