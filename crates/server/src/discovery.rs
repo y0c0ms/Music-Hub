@@ -26,7 +26,7 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::auth::Session;
-use crate::releases::{consolidate, needs_tracklist, parse_recordings};
+use crate::releases::{consolidate, needs_tracklist, parse_recordings, song_key};
 use crate::AppState;
 
 const DEFAULT_DECK: usize = 20;
@@ -474,6 +474,10 @@ pub struct AcquireReleaseReq {
     /// tracklist, and no search is run.
     #[serde(default)]
     playlist_id: String,
+    /// The row's MusicBrainz id when it has no playlist: the tracklist to fall
+    /// back on when the album cannot be found by name.
+    #[serde(default)]
+    mbid: String,
 }
 
 /// `POST /api/discovery/acquire-release` — resolve a release and enqueue it.
@@ -520,7 +524,9 @@ pub async fn acquire_release(
                 }
             }
         }
-    } else if let Some(album) = release_album(req.playlist_id.trim(), artist, title).await {
+    } else if let Some(album) =
+        find_release(&app, req.playlist_id.trim(), req.mbid.trim(), artist, title).await
+    {
         for tr in &album.tracks {
             if app
                 .acquire
@@ -547,6 +553,91 @@ pub async fn acquire_release(
     }
     tracing::info!(user = %session.username, %artist, %title, queued, "acquire release");
     Json(json!({ "queued": queued })).into_response()
+}
+
+/// The songs of an album release, by the most exact route that answers: its own
+/// playlist, an album of that name, or its MusicBrainz tracklist song by song.
+async fn find_release(
+    app: &AppState,
+    playlist_id: &str,
+    mbid: &str,
+    artist: &str,
+    title: &str,
+) -> Option<AcquireAlbum> {
+    if let Some(album) = release_album(playlist_id, artist, title).await {
+        return Some(album);
+    }
+    if !is_mbid(mbid) {
+        return None;
+    }
+    // The id is a release group from MusicBrainz or a release from ListenBrainz,
+    // and the row does not say which; asking for the wrong one finds nothing.
+    let mut songs = Vec::new();
+    for path in [group_tracklist_path(mbid), release_tracklist_path(mbid)] {
+        let request = app
+            .discovery
+            .http
+            .get(format!("{MB_BASE}/{path}"))
+            .header(header::USER_AGENT, MB_USER_AGENT);
+        songs = musicbrainz(request, MB_BUSY_WAIT)
+            .await
+            .map(|body| parse_recordings(&body))
+            .unwrap_or_default();
+        if !songs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(MB_RATE).await;
+    }
+    songs.truncate(MAX_SONGS_BY_NAME);
+    let mut tracks = Vec::new();
+    for song in &songs {
+        if let Ok(hits) = mh_media::acquire::search_source(&format!("{artist} {song}"), 5).await {
+            if let Some(hit) = pick_song(&hits, artist, song) {
+                tracks.push(Acquire {
+                    title: song.clone(),
+                    artist: artist.to_owned(),
+                    ..hit
+                });
+            }
+        }
+    }
+    if tracks.is_empty() {
+        return None;
+    }
+    tracing::info!(%artist, %title, songs = songs.len(), found = tracks.len(), "release found song by song");
+    Some(AcquireAlbum {
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        track_count: i32::try_from(tracks.len()).unwrap_or(i32::MAX),
+        duration_sec: tracks.iter().map(|t| t.duration).sum(),
+        tracks,
+        ..Default::default()
+    })
+}
+
+/// Songs looked up one by one for a release: a search each, about a second.
+const MAX_SONGS_BY_NAME: usize = 40;
+
+/// Where MusicBrainz has the tracklists of a release group's editions.
+fn group_tracklist_path(mbid: &str) -> String {
+    format!("release?release-group={mbid}&inc=recordings&limit=25&fmt=json")
+}
+
+/// Where MusicBrainz has the tracklist of one release.
+fn release_tracklist_path(mbid: &str) -> String {
+    format!("release/{mbid}?inc=recordings&fmt=json")
+}
+
+/// The search hit that is this song: a normal length, and the song's own title.
+/// Never merely the first hit, which for a song that is not up yet is another one.
+fn pick_song(hits: &[Acquire], artist: &str, song: &str) -> Option<Acquire> {
+    let want = song_key(artist, song);
+    let same: Vec<Acquire> = hits
+        .iter()
+        .filter(|h| song_key(artist, &h.title) == want)
+        .cloned()
+        .collect();
+    pick_hit(&same)
 }
 
 /// The tracklist to download for an album release: its own playlist when the
@@ -616,6 +707,8 @@ pub struct ReleaseTracksQuery {
     title: String,
     #[serde(default)]
     playlist: String,
+    #[serde(default)]
+    mbid: String,
 }
 
 /// `GET /api/discovery/release-tracks` — the songs of an album or EP in the New
@@ -624,18 +717,21 @@ pub struct ReleaseTracksQuery {
 /// The same lookup [`acquire_release`] downloads from, so what is shown is what
 /// would be fetched. A MusicBrainz or ListenBrainz row has no playlist of its own
 /// and is found by name; before this it could only answer that it had no tracks.
-pub async fn release_tracks(Query(q): Query<ReleaseTracksQuery>) -> Response {
+pub async fn release_tracks(
+    State(app): State<AppState>,
+    Query(q): Query<ReleaseTracksQuery>,
+) -> Response {
     let (artist, title) = (q.artist.trim(), q.title.trim());
     if artist.is_empty() || title.is_empty() {
         return err(StatusCode::BAD_REQUEST, "artist and title are required");
     }
-    release_album(q.playlist.trim(), artist, title)
+    find_release(&app, q.playlist.trim(), q.mbid.trim(), artist, title)
         .await
         .map_or_else(
             || {
                 err(
                     StatusCode::NOT_FOUND,
-                    "This release is not on YouTube Music yet, so its songs cannot be listed.",
+                    "Could not find this release on YouTube Music, so its songs cannot be listed.",
                 )
             },
             |album| Json(album).into_response(),
@@ -1395,7 +1491,7 @@ fn parse_release_groups(body: &Value, artist: &str, since: &str, today: &str) ->
             kind: primary.to_owned(),
             cover,
             tracklist_path: if is_mbid(&mbid) {
-                format!("release?release-group={mbid}&inc=recordings&limit=25&fmt=json")
+                group_tracklist_path(&mbid)
             } else {
                 String::new()
             },
@@ -1503,7 +1599,7 @@ fn parse_fresh(items: &[Value]) -> Vec<Release> {
                 .to_owned(),
             cover,
             tracklist_path: if is_mbid(release_mbid) {
-                format!("release/{release_mbid}?inc=recordings&fmt=json")
+                release_tracklist_path(release_mbid)
             } else {
                 String::new()
             },
@@ -2467,6 +2563,25 @@ mod tests {
         assert!(musicbrainz(client.get(&url), Duration::ZERO)
             .await
             .is_none());
+    }
+
+    #[test]
+    fn a_song_is_never_replaced_by_another_hit() {
+        let hit = |id: &str, title: &str, duration: i32| Acquire {
+            source_id: id.to_owned(),
+            title: title.to_owned(),
+            duration,
+            ..Default::default()
+        };
+        let hits = [
+            hit("a", "J. Cole - Port Antonio", 316),
+            hit("b", "Javari (10 hour loop)", 36_000),
+            hit("c", "J. Cole - Javari", 7200),
+            hit("d", "J. Cole - Javari (Official Audio)", 200),
+        ];
+        let got = pick_song(&hits, "J. Cole", "Javari").unwrap();
+        assert_eq!(got.source_id, "d");
+        assert!(pick_song(&hits, "J. Cole", "Live Long").is_none());
     }
 
     #[test]

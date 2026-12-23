@@ -366,6 +366,7 @@ export const acquireRelease = (rel) =>
       title: rel.title,
       kind: rel.kind || '',
       playlistId: releasePlaylist(rel),
+      mbid: releaseMbid(rel),
     },
   });
 
@@ -376,6 +377,8 @@ export const releaseSource = (rel) =>
     { timeoutMs: SOURCE_TIMEOUT_MS },
   );
 
+/** A row's id is its playlist on YouTube Music, or else its MusicBrainz id. */
+const releaseMbid = (rel) => (releasePlaylist(rel) ? '' : rel.mbid || '');
 const releasePlaylist = (rel) => (String(rel.mbid || '').startsWith('OLAK5uy_') ? rel.mbid : '');
 
 /**
@@ -385,7 +388,7 @@ const releasePlaylist = (rel) => (String(rel.mbid || '').startsWith('OLAK5uy_') 
  */
 export const releaseTracks = (rel) =>
   request(
-    `/api/discovery/release-tracks?artist=${encodeURIComponent(rel.artist)}&title=${encodeURIComponent(rel.title)}&playlist=${encodeURIComponent(releasePlaylist(rel))}`,
+    `/api/discovery/release-tracks?artist=${encodeURIComponent(rel.artist)}&title=${encodeURIComponent(rel.title)}&playlist=${encodeURIComponent(releasePlaylist(rel))}&mbid=${encodeURIComponent(releaseMbid(rel))}`,
     { timeoutMs: SOURCE_TIMEOUT_MS },
   );
 

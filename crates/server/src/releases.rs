@@ -61,7 +61,8 @@ fn is_credit(part: &str) -> bool {
 
 /// A song title reduced to what identifies the song by this artist: no guest
 /// credits, no "(Official Video)", no leading "Artist - ", folded by [`norm`].
-fn song_key(artist: &str, title: &str) -> String {
+#[must_use]
+pub fn song_key(artist: &str, title: &str) -> String {
     let mut t = title.trim().to_owned();
     if let Some((head, tail)) = t.split_once(" - ") {
         if !tail.trim().is_empty() && same_artist(head, artist) {
