@@ -36,7 +36,7 @@
   }
 </script>
 
-<div class="min-h-[100dvh] flex flex-col items-center justify-center px-6 py-10 pt-safe pb-safe">
+<div class="min-h-[100dvh] flex flex-col items-center justify-center px-6 py-10">
   <div class="w-full max-w-sm space-y-6">
     <div class="flex flex-col items-center gap-3 text-center">
       <div

@@ -87,6 +87,9 @@ pub struct Artist {
     pub id: String,
     pub name: String,
     pub album_count: i32,
+    /// Songs crediting them; many artists have songs here and no album.
+    #[serde(default)]
+    pub song_count: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cover_url: String,
 }
@@ -344,6 +347,7 @@ mod tests {
                 id: "ar1".into(),
                 name: "Band".into(),
                 album_count: 0,
+                song_count: 0,
                 ..Default::default()
             }),
             json!({"id":"ar1","name":"Band","albumCount":0})

@@ -30,7 +30,7 @@
     toggle,
     dropBook,
   } from '../lib/player.js';
-  import { fmtTime } from '../lib/format.js';
+  import { fmtTime, plural } from '../lib/format.js';
   import { toast } from '../lib/toast.js';
   import { noteLibraryChanged } from '../lib/library-events.js';
   import { registerBook, resumeAdvice, chapterIndexAt, ago } from '../lib/bookmark.js';
@@ -230,7 +230,7 @@
           <h1 class="text-lg font-semibold leading-tight break-words">{book.title}</h1>
           <p class="text-sm text-slate-400 truncate">{book.author}</p>
           <p class="text-[11px] font-medium text-sky-300/90 mt-1">
-            {book.chapterCount} chapters · {human(book.durationSec)}
+            {plural(book.chapterCount, 'chapter', 'chapters')} · {human(book.durationSec)}
           </p>
         </div>
       </div>

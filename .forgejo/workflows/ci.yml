@@ -87,7 +87,7 @@ jobs:
         working-directory: src/web
         run: >
           npx --yes c8 --reporter=lcovonly --report-dir=../coverage/js
-          sh -c 'node mock/saved.test.mjs && node mock/album-state.test.mjs && node mock/bookmark.test.mjs'
+          sh -c 'node mock/saved.test.mjs && node mock/album-state.test.mjs && node mock/bookmark.test.mjs && node mock/lists.test.mjs && node mock/api-timeout.test.mjs'
 
       # Total Rust line coverage must not drop below .github/coverage-floor.
       - name: total coverage floor

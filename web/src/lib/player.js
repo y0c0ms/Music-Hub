@@ -1037,10 +1037,12 @@ export function yieldAudio() {
 export async function transfer(id) {
   try {
     apply(await api.playbackTransfer(id));
-  } catch {
-    // 404 means the device was never seen; refreshDevices will drop it.
+  } finally {
+    // Also after a failure, which the caller reports: a 404 means the device is
+    // gone, and the refreshed list drops it. Swallowing the error here made both
+    // device lists say "Playing on ..." when nothing had moved.
+    refreshDevices();
   }
-  refreshDevices();
 }
 
 export async function refreshDevices() {

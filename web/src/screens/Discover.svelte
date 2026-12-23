@@ -60,10 +60,8 @@
   const REL_COMMIT = 72;
 
   // The tracklist of an opened release. Resolved from the server on tap, so it
-  // is a separate sheet rather than something the New Releases list carries:
-  // the nightly sweep knows each tracklist (it needs it to decide whether the
-  // release is already owned) but does not keep it, and putting it in the list
-  // payload would make every scroll carry 300 releases' worth of tracks.
+  // is a separate sheet rather than something the New Releases list carries: in
+  // the list payload, every scroll would carry 300 releases' worth of tracks.
   let relSheet = null; // the AcquireAlbum being shown
   let relSheetLoading = false;
   let relSheetFor = null; // relKey of the row being resolved, for its spinner
@@ -71,18 +69,11 @@
 
   async function openRelTracks(r) {
     if (relSheetLoading) return;
-    // Only a YouTube-sourced release has a playlist id to resolve. The rest
-    // come from ListenBrainz, where the release is keyed by MBID and has no
-    // public playlist behind it, so there is nothing to list.
-    if (!r.mbid || !r.mbid.startsWith('OLAK5uy_')) {
-      toast('No tracklist for this one — it comes from ListenBrainz', 'error');
-      return;
-    }
     relSheetLoading = true;
     relSheetFor = relKey(r);
     relSheetError = null;
     try {
-      relSheet = await api.releaseAlbum(r.mbid);
+      relSheet = await api.releaseTracks(r);
     } catch (e) {
       relSheetError = e.message || 'Could not load the tracklist';
     } finally {
@@ -193,6 +184,7 @@
 
   function closeRelSheet() {
     relSheet = null;
+    relSheetFor = null;
     relSheetError = null;
   }
 
@@ -229,6 +221,9 @@
     if (dir === 'right') grabRelease(r);
     else removeRelease(r);
   }
+
+  /** An EP has a tracklist to open just as an album does; only a single has none. */
+  const isSingle = (r) => (r.kind || '').toLowerCase() === 'single';
 
   const relKey = (r) => `${r.artist}\u0000${r.title}`;
 
@@ -618,6 +613,10 @@
       </div>
     {:else}
       <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain -mx-1 px-1 mt-3 space-y-5">
+        <!-- The gestures are invisible until someone is told about them. -->
+        <p class="text-[11px] text-slate-500 px-1">
+          Swipe a release right to download it, left to remove it from this list.
+        </p>
         {#each sections as section (section.label)}
           <section class="space-y-2">
             <h2 class="text-[11px] font-semibold uppercase tracking-wide text-slate-500 px-1">
@@ -660,7 +659,7 @@
                 : 'transition-transform duration-200 ease-out'}"
               style="transform: translate3d({relSwipingId === key ? relDx : 0}px,0,0)"
             >
-              {#if r.kind === 'Album'}
+              {#if !isSingle(r)}
                 <!-- An album: the row itself opens the tracklist, the way an
                      album card in Search does. Tapping the title is what anyone
                      would try, and making it a button is what makes that work
@@ -708,7 +707,19 @@
               {/if}
               <!-- Only a single gets a play button, and it replaces Tracks
                    rather than sitting beside it. -->
-              {#if r.kind !== 'Album'}
+              {#if isSingle(r)}
+                <button
+                  on:click={() => grabRelease(r)}
+                  disabled={!!st}
+                  aria-label="Download {r.title}"
+                  class="w-11 h-11 shrink-0 rounded-full border border-slate-700 text-slate-200 flex items-center justify-center active:bg-slate-800 disabled:opacity-60"
+                >
+                  {#if st === 'downloading'}
+                    <Loader2 class="w-5 h-5 animate-spin" />
+                  {:else}
+                    <Download class="w-5 h-5" />
+                  {/if}
+                </button>
                 <button
                   on:click={() => togglePreview(r)}
                   aria-label="Preview {r.title}"
@@ -1006,7 +1017,7 @@
     role="alertdialog"
     aria-label="Tracklist unavailable"
   >
-    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-900 p-5 pb-safe space-y-4">
+    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-900 p-5 pb-sheet space-y-4">
       <div class="flex items-start gap-3">
         <AlertTriangle class="w-5 h-5 text-amber-400 mt-0.5 shrink-0" />
         <p class="text-sm text-slate-200 break-words">{relSheetError}</p>
@@ -1035,7 +1046,7 @@
 {#if confirmDelete}
   <!-- Second confirmation for the one action in this app that destroys data. -->
   <div class="fixed inset-0 z-40 bg-slate-950/80 backdrop-blur-sm flex items-end">
-    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-900 p-5 pb-safe space-y-4">
+    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-900 p-5 pb-sheet space-y-4">
       <div class="flex items-start gap-3">
         <Trash2 class="w-5 h-5 text-red-400 mt-0.5 shrink-0" />
         <div class="min-w-0">

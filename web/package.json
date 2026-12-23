@@ -11,7 +11,9 @@
     "dev:mock": "node mock/server.mjs & vite",
     "test:saved": "node mock/saved.test.mjs",
     "test:album-state": "node mock/album-state.test.mjs",
-    "test:bookmark": "node mock/bookmark.test.mjs"
+    "test:bookmark": "node mock/bookmark.test.mjs",
+    "test:lists": "node mock/lists.test.mjs",
+    "test:api-timeout": "node mock/api-timeout.test.mjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",

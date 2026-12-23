@@ -31,7 +31,7 @@ pub struct YtRelease {
     pub cover: String,
     pub date: String,
     /// The playlist could not be dated, so the row is labelled rather than
-    /// sorted into a week. Set by [`release_date`].
+    /// sorted into a week. See [`Dating::Unknown`].
     pub date_uncertain: bool,
     /// n == 1, so this is a single rather than an album.
     pub is_single: bool,
@@ -107,7 +107,7 @@ const RELEASE_ID_PREFIX: &str = "OLAK5uy_";
 /// the album you want simply could not appear. The limit only bounds work for
 /// playlists not yet in the cache, and those pay for the expensive resolve, so
 /// a shelf far longer than this would still cost one flat listing.
-const SHELF_LIMIT: usize = 50;
+const SHELF_LIMIT: usize = mh_media::acquire::RELEASE_SHELF_LIMIT;
 
 /// Pick the release playlists out of a `yt-dlp --flat-playlist` dump of a
 /// channel's Releases shelf.
@@ -177,58 +177,71 @@ fn clean_shelf_title(raw: &str) -> String {
     raw.trim().to_owned()
 }
 
-/// The release date for a playlist, and whether it can be trusted.
+/// What a playlist's tracks say about when it was released.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dating {
+    /// A real release date inside the new-release window.
+    Released(String),
+    /// Every track is older than the window: an old record, whatever the playlist
+    /// says about its own last edit.
+    Old,
+    /// Nothing conclusive. The playlist's last-edited stamp, empty when there is
+    /// none; it can order rows but is not a release date.
+    Unknown(String),
+}
+
+/// The date of one track: the label's own release date when `YouTube` Music has
+/// it, else the day it was uploaded. The upload alone is misleading, because a
+/// 2013 record is often uploaded again years later.
+fn track_date(entry: &Value) -> String {
+    let released = ymd_to_iso(entry["release_date"].as_str().unwrap_or(""));
+    if released.is_empty() {
+        ymd_to_iso(entry["upload_date"].as_str().unwrap_or(""))
+    } else {
+        released
+    }
+}
+
+/// When a release playlist came out.
 ///
-/// YouTube publishes no date for a release playlist. Two things are observable:
+/// `YouTube` publishes no date for a release playlist, only `modified_date`, which
+/// moves whenever the playlist is touched, and a date for each track in it.
 ///
-/// * `modified_date` on the playlist - when the playlist itself was last touched.
-/// * the upload date of each track inside it.
-///
-/// The track dates are the better source, because artists put pre-release
-/// singles out months ahead of the album: the album's tracks share one date and
-/// the single is the odd one out. So the **modal** track date is taken, but only
-/// when it is recent enough to be a candidate release at all - a playlist whose
-/// tracks all cluster on a 2023 date is an older record being re-uploaded, and its
-/// cluster is not a release date.
-///
-/// When the cluster is not trustworthy the playlist's `modified_date` is used
-/// instead and the row is marked uncertain, so the list can label it rather than
-/// sort a two-year-old album into this week.
+/// * The **modal** track date is the release date: the tracks of an album share
+///   one date, and a single released ahead of it is the odd one out.
+/// * When even the **newest** track is older than the window, the record is old.
+///   These used to be listed under their last-edited stamp as "date unknown",
+///   which put *AM* (2013) and *Melophobia* (2013) among the new releases: 103 of
+///   one listener's 133 rows on 2026-12-23.
+/// * Tracks with no common date, some of them recent, stay [`Dating::Unknown`].
 #[must_use]
-pub fn release_date(body: &Value, since: &str) -> (String, bool) {
+pub fn release_date(body: &Value, since: &str) -> Dating {
     let dates: Vec<String> = body["entries"]
         .as_array()
         .map(|es| {
             es.iter()
-                .filter_map(|e| e["upload_date"].as_str())
-                .map(ymd_to_iso)
+                .map(track_date)
                 .filter(|d| !d.is_empty())
                 .collect()
         })
         .unwrap_or_default();
-    if !dates.is_empty() {
+    if let Some(newest) = dates.iter().max() {
+        if newest.as_str() < since {
+            return Dating::Old;
+        }
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for d in &dates {
             *counts.entry(d.as_str()).or_default() += 1;
         }
-        // Modal date, but only if a real share of the tracks agree on it. A
-        // playlist whose tracks are all different dates has no cluster to trust.
-        let (modal, hits) = counts
-            .into_iter()
-            .max_by_key(|(_, n)| *n)
-            .map(|(d, n)| (d.to_owned(), n))
-            .unwrap_or_default();
-        // Clustered but too old to be a new release, or no cluster at all: fall
-        // through to the playlist's own date, marked uncertain.
-        if !modal.is_empty() && hits * 2 >= dates.len() && modal.as_str() >= since {
-            return (modal, false);
+        // The later date on a tie, so that the answer does not depend on hash order.
+        let modal = counts.into_iter().max_by_key(|&(d, n)| (n, d));
+        if let Some((date, hits)) = modal {
+            if hits * 2 >= dates.len() && date >= since {
+                return Dating::Released(date.to_owned());
+            }
         }
     }
-    let modified = ymd_to_iso(body["modified_date"].as_str().unwrap_or(""));
-    if modified.is_empty() {
-        return (String::new(), true);
-    }
-    (modified, true)
+    Dating::Unknown(ymd_to_iso(body["modified_date"].as_str().unwrap_or("")))
 }
 
 /// yt-dlp reports dates as `YYYYMMDD`; the rest of this module uses ISO dates so
@@ -258,6 +271,8 @@ pub(crate) fn to_release(y: &YtRelease) -> Release {
         track_count: y.track_count,
         source: "youtube".to_owned(),
         date_uncertain: y.date_uncertain,
+        other_ids: Vec::new(),
+        tracklist_path: String::new(),
     }
 }
 
@@ -285,11 +300,10 @@ fn cached_release(
         artist: artist.to_owned(),
         title,
         playlist_id: playlist_id.to_owned(),
-        // The tracklist is deliberately NOT cached - that is the cost v114
-        // removed. Its length is, because album ownership needs it: without
-        // the count a fully downloaded album was only recognised on the one
-        // night its playlist was resolved, and came back the night after.
-        tracks: Vec::new(),
+        // Cached with the rest: without the songs, album ownership and "this
+        // single is already on that album" were only known on the one night the
+        // playlist was resolved.
+        tracks: hit.tracks.clone(),
         track_count: hit.track_count,
         cover: hit.cover.clone(),
         date: hit.release_date.clone(),
@@ -303,7 +317,8 @@ fn cached_release(
 /// Facts recorded before the release that added them are missing, and they stay
 /// missing if the cache-hit path is trusted, since it never resolves: covers
 /// (v116), whether the playlist is a single rather than defaulted to "album"
-/// (migration 0010), and the track count album ownership needs (migration 0011).
+/// (migration 0010), the track count album ownership needs (migration 0011), and
+/// the songs themselves (migration 0012).
 /// An undated row is never complete: its date is the playlist's last-modified
 /// stamp, which can still change.
 ///
@@ -311,7 +326,11 @@ fn cached_release(
 /// after which it is cached like any other. The cost is paid one time per row
 /// rather than every night, and no row is left permanently wrong.
 const fn cache_hit_is_complete(hit: &mh_db::discovery::CheckedPlaylist) -> bool {
-    hit.dated && !hit.cover.is_empty() && hit.is_single_known && hit.track_count > 0
+    hit.dated
+        && !hit.cover.is_empty()
+        && hit.is_single_known
+        && hit.track_count > 0
+        && !hit.tracks.is_empty()
 }
 
 /// What a warm sweep does with one shelf entry.
@@ -327,9 +346,10 @@ enum Reuse {
 
 /// Decide whether a shelf entry needs yt-dlp at all.
 ///
-/// - A complete record is rebuilt from the cache, unless its date has fallen out
-///   of the window: the window check used to run only for uncached playlists, so
-///   a cached release was listed as "new" for as long as it stayed on the shelf.
+/// - A record whose date has fallen out of the window is left out: the window
+///   check used to run only for uncached playlists, so a cached release was
+///   listed as "new" for as long as it stayed on the shelf.
+/// - A complete record is rebuilt from the cache.
 /// - A rejection (recorded with no date) is trusted for
 ///   [`mh_db::discovery::REJECTION_RECHECK_DAYS`]. It used to be written and
 ///   never read back, so every sweep re-checked every rejected playlist.
@@ -339,17 +359,35 @@ fn reuse(hit: Option<&mh_db::discovery::CheckedPlaylist>, since: &str) -> Reuse 
     let Some(hit) = hit else {
         return Reuse::Resolve;
     };
+    if hit.dated && hit.release_date.as_str() < since {
+        return Reuse::Skip;
+    }
     if cache_hit_is_complete(hit) {
-        return if hit.release_date.as_str() < since {
-            Reuse::Skip
-        } else {
-            Reuse::Emit
-        };
+        return Reuse::Emit;
     }
     if !hit.dated && hit.release_date.is_empty() && hit.recently_checked {
         return Reuse::Skip;
     }
     Reuse::Resolve
+}
+
+/// Record a playlist that is not a new release, so the next sweeps leave it alone.
+async fn reject(pool: &mh_db::Pool, playlist_id: &str, artist_key: &str) {
+    if let Err(e) = mh_db::discovery::mark_playlist_checked(
+        pool,
+        playlist_id,
+        artist_key,
+        "",
+        false,
+        "",
+        false,
+        false,
+        &[],
+    )
+    .await
+    {
+        tracing::warn!(error = %e, playlist = %playlist_id, "new-releases: playlist cache");
+    }
 }
 
 /// One artist's releases from their channel, newest first.
@@ -425,12 +463,7 @@ pub(crate) async fn artist_releases(
             Reuse::Skip => continue,
             Reuse::Emit => {
                 if let Some(hit) = hit {
-                    out.push(cached_release(
-                        &channel.channel_name,
-                        title,
-                        &playlist_id,
-                        hit,
-                    ));
+                    out.push(cached_release(artist, title, &playlist_id, hit));
                 }
                 continue;
             }
@@ -445,18 +478,7 @@ pub(crate) async fn artist_releases(
             continue;
         };
         if modified.is_empty() || modified.as_str() < since {
-            let _ = mh_db::discovery::mark_playlist_checked(
-                pool,
-                &playlist_id,
-                &key,
-                "",
-                false,
-                "",
-                false,
-                false,
-                0,
-            )
-            .await;
+            reject(pool, &playlist_id, &key).await;
             continue;
         }
         let Ok(body) = mh_media::acquire::release_playlist(&playlist_id).await else {
@@ -465,36 +487,18 @@ pub(crate) async fn artist_releases(
         // The date the row shows comes from the resolved track dates, which are
         // more accurate than the playlist's own stamp. The stamp is only ever a
         // fallback, and marks the row uncertain when it is the one being used.
-        let (date, uncertain) = release_date(&body, since);
+        let (date, uncertain) = match release_date(&body, since) {
+            Dating::Released(date) => (date, false),
+            Dating::Unknown(stamp) => (stamp, true),
+            Dating::Old => (String::new(), true),
+        };
         if date.is_empty() {
-            let _ = mh_db::discovery::mark_playlist_checked(
-                pool,
-                &playlist_id,
-                &key,
-                "",
-                false,
-                "",
-                false,
-                false,
-                0,
-            )
-            .await;
+            reject(pool, &playlist_id, &key).await;
             continue;
         }
         let (tracks, cover, is_single) = parse_playlist(&body);
         if tracks.is_empty() {
-            let _ = mh_db::discovery::mark_playlist_checked(
-                pool,
-                &playlist_id,
-                &key,
-                "",
-                false,
-                "",
-                false,
-                false,
-                0,
-            )
-            .await;
+            reject(pool, &playlist_id, &key).await;
             continue;
         }
         // Only a date derived from the tracks themselves is safe to keep. An
@@ -509,14 +513,17 @@ pub(crate) async fn artist_releases(
             &cover,
             is_single,
             true,
-            tracks.len(),
+            &tracks,
         )
         .await
         {
             tracing::warn!(error = %e, playlist = %playlist_id, "new-releases: playlist cache");
         }
         out.push(to_release(&YtRelease {
-            artist: channel.channel_name.clone(),
+            // The artist as the library knows them, not the channel's name: a
+            // channel is called "Official Arctic Monkeys" or "Lamparina Oficial",
+            // and a download tagged with that becomes a second artist on disk.
+            artist: artist.to_owned(),
             title,
             playlist_id,
             track_count: tracks.len(),
@@ -600,43 +607,60 @@ mod tests {
             { "upload_date": "20260924" },
             { "upload_date": "20260924" },
         ]});
-        let (date, uncertain) = release_date(&body, "2026-05-31");
-        assert_eq!(date, "2026-09-24");
-        assert!(!uncertain, "a clean recent cluster is a real release date");
+        assert_eq!(
+            release_date(&body, "2026-05-31"),
+            Dating::Released("2026-09-24".to_owned())
+        );
     }
 
     #[test]
-    fn an_old_cluster_never_becomes_a_new_release_date() {
-        // Tracks all cluster on 2024: an older record re-uploaded, not a release.
-        // Taking the mode here would file it in "New this week" forever.
-        let body = json!({ "modified_date": "20260822", "entries": [
-            { "upload_date": "20240704" },
-            { "upload_date": "20240704" },
-            { "upload_date": "20240704" },
+    fn an_old_record_is_not_a_new_release_however_recently_its_playlist_was_edited() {
+        // "AM" as YouTube Music reports it: a 2013 album, some of it official
+        // videos without a release date, in a playlist last edited this month.
+        let body = json!({ "modified_date": "20261203", "entries": [
+            { "upload_date": "20130619" },
+            { "upload_date": "20120227" },
+            { "upload_date": "20141209", "release_date": "20130909" },
+            { "upload_date": "20141209", "release_date": "20130909" },
+            { "upload_date": "20170125", "release_date": "20130909" },
         ]});
-        let (date, uncertain) = release_date(&body, "2026-05-31");
-        assert_ne!(date, "2024-07-04");
-        assert!(uncertain, "an old cluster must fall back, not be trusted");
+        assert_eq!(release_date(&body, "2026-08-25"), Dating::Old);
     }
 
     #[test]
-    fn scattered_track_dates_fall_back_to_the_playlist_date() {
+    fn an_old_record_uploaded_again_is_dated_by_its_release_not_its_upload() {
+        let body = json!({ "modified_date": "20261203", "entries": [
+            { "upload_date": "20261120", "release_date": "20130909" },
+            { "upload_date": "20261120", "release_date": "20130909" },
+        ]});
+        assert_eq!(release_date(&body, "2026-08-25"), Dating::Old);
+    }
+
+    #[test]
+    fn scattered_track_dates_with_a_recent_one_stay_unknown() {
         let body = json!({ "modified_date": "20260926", "entries": [
             { "upload_date": "20240101" },
             { "upload_date": "20250607" },
             { "upload_date": "20260808" },
         ]});
-        let (date, uncertain) = release_date(&body, "2026-05-31");
-        assert_eq!(date, "2026-09-26");
-        assert!(uncertain);
+        assert_eq!(
+            release_date(&body, "2026-05-31"),
+            Dating::Unknown("2026-09-26".to_owned())
+        );
     }
 
     #[test]
-    fn a_playlist_with_no_dates_at_all_is_still_listed() {
+    fn a_playlist_with_no_dates_at_all_is_unknown_not_old() {
         let body = json!({ "modified_date": null, "entries": [] });
-        let (date, uncertain) = release_date(&body, "2026-05-31");
-        assert!(date.is_empty());
-        assert!(uncertain);
+        assert_eq!(
+            release_date(&body, "2026-05-31"),
+            Dating::Unknown(String::new())
+        );
+        let undated = json!({ "modified_date": "20260926", "entries": [{ "title": "x" }] });
+        assert_eq!(
+            release_date(&undated, "2026-05-31"),
+            Dating::Unknown("2026-09-26".to_owned())
+        );
     }
 
     #[test]
@@ -692,7 +716,8 @@ mod tests {
             cover: "https://i9.ytimg.com/s_p/OLAK5uy_x/hqdefault.jpg?sqp=abc&rs=def".to_owned(),
             is_single: false,
             is_single_known: true,
-            track_count: 11,
+            track_count: 2,
+            tracks: vec!["Somewhere Only We Know".to_owned(), "Bedshaped".to_owned()],
             recently_checked: true,
         }
     }
@@ -711,8 +736,12 @@ mod tests {
         assert_eq!(rel.kind, "Album");
         assert_eq!(rel.date, "2026-09-28");
         assert_eq!(
-            rel.track_count, 11,
+            rel.track_count, 2,
             "a cached album lost its track count, so an owned album reappears"
+        );
+        assert_eq!(
+            rel.tracks, hit.tracks,
+            "a cached album lost its songs, so its singles are listed beside it"
         );
     }
 
@@ -768,6 +797,13 @@ mod tests {
                 "no track count (0011)",
                 mh_db::discovery::CheckedPlaylist {
                     track_count: 0,
+                    ..complete()
+                },
+            ),
+            (
+                "no songs (0012)",
+                mh_db::discovery::CheckedPlaylist {
+                    tracks: Vec::new(),
                     ..complete()
                 },
             ),

@@ -27,6 +27,7 @@ pub mod internal;
 pub mod library;
 pub mod mutate;
 pub mod playback;
+mod releases;
 pub mod scan;
 pub mod settings;
 pub mod stream;
@@ -177,6 +178,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/discovery/release-source",
             get(discovery::release_source),
+        )
+        .route(
+            "/api/discovery/release-tracks",
+            get(discovery::release_tracks),
         )
         .route(
             "/api/discovery/dismiss-release",

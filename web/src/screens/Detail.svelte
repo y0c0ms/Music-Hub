@@ -169,7 +169,11 @@
             </p>
           {:else if entry.type === 'artist'}
             <p class="text-[11px] text-slate-500">
-              {plural(data.albums?.length || 0, 'album', 'albums')}
+              {data.albums?.length ? `${plural(data.albums.length, 'album', 'albums')} · ` : ''}{plural(
+                tracks.length,
+                'song',
+                'songs',
+              )}
             </p>
           {:else}
             <p class="text-[11px] text-slate-500">
@@ -256,8 +260,8 @@
               <AlbumCard {album} width="w-full" />
             {/each}
           </div>
-        {:else}
-          <p class="py-12 text-center text-xs text-slate-500">No albums for this artist.</p>
+        {:else if !tracks.length}
+          <p class="py-12 text-center text-xs text-slate-500">Nothing by this artist.</p>
         {/if}
       {:else if !tracks.length}
         <p class="py-12 text-center text-xs text-slate-500">This one is empty.</p>

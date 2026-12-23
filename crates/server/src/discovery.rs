@@ -26,6 +26,7 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::auth::Session;
+use crate::releases::{consolidate, needs_tracklist, parse_recordings};
 use crate::AppState;
 
 const DEFAULT_DECK: usize = 20;
@@ -360,9 +361,17 @@ pub async fn new_releases(
         .await
         .unwrap_or_default();
     if !cached.is_empty() {
+        // A single downloaded since last night is no longer new to this user.
+        // Albums wait for the next sweep: the cache does not keep their songs.
+        let owned = mh_db::discovery::owned_tracks(&app.pool, session.user_id)
+            .await
+            .unwrap_or_default();
         let out: Vec<Value> = cached
             .into_iter()
             .filter(|r| !judged.contains(&release_key(&r.mbid, &r.artist, &r.title)))
+            .filter(|r| {
+                !(r.kind.eq_ignore_ascii_case("single") && owned_track(&owned, &r.artist, &r.title))
+            })
             .map(|r| cached_release_json(&r))
             .collect();
         return Json(json!({ "releases": out, "cached": true })).into_response();
@@ -376,7 +385,7 @@ pub async fn new_releases(
             .into_response();
     }
     let releases = match fresh_releases(&app.discovery.http, &lb, days).await {
-        Ok(r) => r,
+        Ok(r) => consolidate(r),
         Err(e) => {
             tracing::warn!(error = %e, "new releases");
             return Json(json!({ "releases": [], "note": e })).into_response();
@@ -599,6 +608,38 @@ pub async fn release_source(Query(q): Query<ReleaseSourceQuery>) -> Response {
         .map(|h| h.source_id)
         .unwrap_or_default();
     Json(json!({ "sourceId": source })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReleaseTracksQuery {
+    artist: String,
+    title: String,
+    #[serde(default)]
+    playlist: String,
+}
+
+/// `GET /api/discovery/release-tracks` — the songs of an album or EP in the New
+/// Releases list, so it can be looked through before anything is downloaded.
+///
+/// The same lookup [`acquire_release`] downloads from, so what is shown is what
+/// would be fetched. A MusicBrainz or ListenBrainz row has no playlist of its own
+/// and is found by name; before this it could only answer that it had no tracks.
+pub async fn release_tracks(Query(q): Query<ReleaseTracksQuery>) -> Response {
+    let (artist, title) = (q.artist.trim(), q.title.trim());
+    if artist.is_empty() || title.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "artist and title are required");
+    }
+    release_album(q.playlist.trim(), artist, title)
+        .await
+        .map_or_else(
+            || {
+                err(
+                    StatusCode::NOT_FOUND,
+                    "This release is not on YouTube Music yet, so its songs cannot be listed.",
+                )
+            },
+            |album| Json(album).into_response(),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -985,6 +1026,12 @@ pub(crate) struct Release {
     /// The date is the playlist's own `modified_date` rather than a release date,
     /// so the row must not be sorted into a week on it.
     pub date_uncertain: bool,
+    /// The ids of other copies of this release that were folded into this row, so
+    /// that dismissing any one of them keeps the release away.
+    pub other_ids: Vec<String>,
+    /// Where MusicBrainz has the tracklist, as a path below [`MB_BASE`]. Empty for
+    /// a source that brings its own.
+    pub tracklist_path: String,
 }
 
 /// Recent releases from artists the user listens to, via ListenBrainz.
@@ -1107,14 +1154,12 @@ async fn precompute_once(
             releases.extend(found);
         }
 
-        // Newest first, then de-duplicate by normalised artist+title. A row whose
-        // date is uncertain sorts *below* every dated row whatever its date says:
-        // that date is the playlist's last-modified stamp, so sorting by it would
-        // file an older album into this week on the strength of a later edit.
+        // One row per release, and no single that is on an album in the list.
+        // Before the owned and dismissed filters on purpose: the songs of an album
+        // the listener turned down must not come back one by one as singles.
+        fill_tracklists(&discovery.http, &mut releases).await;
         let before_dedupe = releases.len();
-        releases.sort_by(release_order);
-        let mut seen: HashSet<String> = HashSet::new();
-        releases.retain(|r| seen.insert(format!("{}\u{0}{}", norm(&r.artist), norm(&r.title))));
+        let releases = consolidate(releases);
         let dupe_dropped = before_dedupe - releases.len();
 
         let mut cached = Vec::new();
@@ -1135,7 +1180,10 @@ async fn precompute_once(
                 owned_dropped += 1;
                 continue;
             }
-            if judged.contains(&release_key(&r.mbid, &r.artist, &r.title)) {
+            let dismissed = std::iter::once(&r.mbid)
+                .chain(&r.other_ids)
+                .any(|id| judged.contains(&release_key(id, &r.artist, &r.title)));
+            if dismissed {
                 judged_dropped += 1;
                 continue;
             }
@@ -1178,6 +1226,50 @@ async fn precompute_once(
         done += 1;
     }
     Ok(done)
+}
+
+/// Fetch the tracklists that decide whether a single is already on an album.
+///
+/// MusicBrainz and ListenBrainz name a release without its songs. Only albums that
+/// share an artist with a listed single are looked up, at MusicBrainz's one
+/// request a second; a failed lookup leaves the album without a tracklist, so at
+/// worst its singles stay listed until the next night.
+async fn fill_tracklists(http: &reqwest::Client, releases: &mut [Release]) {
+    let wanted: Vec<usize> = (0..releases.len())
+        .filter(|&i| needs_tracklist(&releases[i], releases))
+        .collect();
+    for i in wanted {
+        tokio::time::sleep(MB_RATE).await;
+        let tracks = musicbrainz_tracks(http, &releases[i].tracklist_path).await;
+        if tracks.is_empty() {
+            tracing::warn!(title = %releases[i].title, "new-releases: no tracklist from MusicBrainz");
+            continue;
+        }
+        releases[i].track_count = tracks.len();
+        releases[i].tracks = tracks;
+    }
+}
+
+/// One tracklist from MusicBrainz, asked again a few times while it says it is busy.
+async fn musicbrainz_tracks(http: &reqwest::Client, path: &str) -> Vec<String> {
+    for _ in 0..3 {
+        let resp = http
+            .get(format!("{MB_BASE}/{path}"))
+            .header(header::USER_AGENT, MB_USER_AGENT)
+            .send()
+            .await;
+        if let Ok(resp) = resp {
+            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                return resp
+                    .json::<Value>()
+                    .await
+                    .map(|body| parse_recordings(&body))
+                    .unwrap_or_default();
+            }
+        }
+        tokio::time::sleep(MB_RATE * 3).await;
+    }
+    Vec::new()
 }
 
 /// The user's most-played artists, reduced to lead names and de-duplicated, for
@@ -1299,6 +1391,12 @@ fn parse_release_groups(body: &Value, artist: &str, since: &str, today: &str) ->
             date: date.to_owned(),
             kind: primary.to_owned(),
             cover,
+            tracklist_path: if is_mbid(&mbid) {
+                format!("release?release-group={mbid}&inc=recordings&limit=25&fmt=json")
+            } else {
+                String::new()
+            },
+            other_ids: Vec::new(),
             mbid,
             confidence: 100,
             // MusicBrainz is queried per release-group and returns no tracklist
@@ -1382,6 +1480,7 @@ fn parse_fresh(items: &[Value]) -> Vec<Release> {
         // the same URL the MusicBrainz path builds. Without this a ListenBrainz row
         // whose release has no CAA entry renders with no artwork at all.
         let rg_mbid = r["release_group_mbid"].as_str().unwrap_or("");
+        let release_mbid = r["release_mbid"].as_str().unwrap_or("");
         let cover = match (r["caa_id"].as_i64(), caa_mbid.is_empty()) {
             (Some(id), false) => format!(
                 "https://archive.org/download/mbid-{caa_mbid}/mbid-{caa_mbid}-{id}_thumb250.jpg"
@@ -1400,7 +1499,13 @@ fn parse_fresh(items: &[Value]) -> Vec<Release> {
                 .unwrap_or("Album")
                 .to_owned(),
             cover,
-            mbid: r["release_mbid"].as_str().unwrap_or("").to_owned(),
+            tracklist_path: if is_mbid(release_mbid) {
+                format!("release/{release_mbid}?inc=recordings&fmt=json")
+            } else {
+                String::new()
+            },
+            other_ids: Vec::new(),
+            mbid: release_mbid.to_owned(),
             confidence,
             // ListenBrainz names the release, not its tracks. Left empty so the
             // ownership check falls back to the release title - seeding it with
@@ -1473,23 +1578,6 @@ fn release_owned_by_album(
     owned_albums
         .iter()
         .any(|(a, al, n)| norm(al) == want && same_artist(a, artist) && *n >= track_count)
-}
-
-/// The sweep's ordering before de-duplication: dated rows first, newest first,
-/// then the more confident match.
-///
-/// De-duplication keeps the first row of each artist+title, so this order also
-/// decides which source's copy survives. An uncertain date is the playlist's
-/// last-modified stamp, not a release date, so it must lose to a real date. The
-/// comparator used to read `b.date_uncertain.cmp(&a.date_uncertain)`, which put
-/// every uncertain row first - live, all 175 uncertain rows sat at positions
-/// 0-174 - so an undated YouTube copy beat a dated MusicBrainz copy of the same
-/// record.
-fn release_order(a: &Release, b: &Release) -> std::cmp::Ordering {
-    a.date_uncertain
-        .cmp(&b.date_uncertain)
-        .then(b.date.cmp(&a.date))
-        .then(b.confidence.cmp(&a.confidence))
 }
 
 /// A stable id for a release in the `judged` set: the MusicBrainz release id when
@@ -1828,21 +1916,26 @@ pub(crate) fn same_artist(a: &str, b: &str) -> bool {
 }
 
 /// Fold a title or artist to a comparable form. Accent folding is load-bearing:
-/// "Motörhead" must match "Motorhead", not become "motrhead".
-fn norm(s: &str) -> String {
+/// "Motörhead" must match "Motorhead", not become "motrhead". A letter of another
+/// alphabet is kept as it is: dropping it folded every Cyrillic or Greek title to
+/// the same empty string, so owning one song marked them all as owned.
+pub(crate) fn norm(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.to_lowercase().chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c);
         } else {
-            out.push_str(fold_accent(c));
+            match fold_accent(c) {
+                "" if c.is_alphanumeric() => out.push(c),
+                folded => out.push_str(folded),
+            }
         }
     }
     out
 }
 
 /// Map a lowercase accented Latin rune to its ASCII skeleton; everything else to
-/// nothing. Covers Latin-1 + Latin Extended-A, the whole of Western music.
+/// nothing, which [`norm`] reads as "no skeleton". Covers Latin-1 + Latin Extended-A, the whole of Western music.
 const fn fold_accent(c: char) -> &'static str {
     match c {
         'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
@@ -2417,47 +2510,6 @@ mod tests {
             "Humor Negro",
             0
         ));
-    }
-
-    fn release(date: &str, uncertain: bool, source: &str) -> Release {
-        Release {
-            artist: "A".to_owned(),
-            title: "T".to_owned(),
-            date: date.to_owned(),
-            kind: "Album".to_owned(),
-            cover: String::new(),
-            mbid: String::new(),
-            confidence: 100,
-            tracks: Vec::new(),
-            source: source.to_owned(),
-            track_count: 0,
-            date_uncertain: uncertain,
-        }
-    }
-
-    #[test]
-    fn a_dated_copy_of_a_release_survives_dedupe_over_an_undated_one() {
-        // The YouTube copy's date is a later playlist edit, so it is "newer"
-        // and uncertain; the MusicBrainz copy has the real release date.
-        let mut rs = [
-            release("2026-10-01", true, "youtube"),
-            release("2026-08-14", false, ""),
-        ];
-        rs.sort_by(release_order);
-        assert_eq!(
-            rs[0].source, "",
-            "the undated copy sorted first and would win dedupe"
-        );
-    }
-
-    #[test]
-    fn dated_releases_sort_newest_first() {
-        let mut rs = [
-            release("2026-08-01", false, "a"),
-            release("2026-09-01", false, "b"),
-        ];
-        rs.sort_by(release_order);
-        assert_eq!(rs[0].source, "b");
     }
 
     #[test]

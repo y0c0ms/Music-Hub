@@ -57,7 +57,7 @@
   <button class="absolute inset-0 bg-black/60" on:click={onClose} aria-label="Close" />
 
   <div
-    class="relative w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl border border-slate-800 bg-slate-950 p-4 pb-safe space-y-3"
+    class="relative w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl border border-slate-800 bg-slate-950 p-4 pb-sheet space-y-3"
   >
     <div class="flex items-center gap-2">
       <Volume2 class="w-4 h-4 text-sky-400 shrink-0" />

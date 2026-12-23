@@ -68,6 +68,10 @@
     return 'Good evening';
   }
 
+  // An explicit order: `play` otherwise follows the shuffle flag, and that flag
+  // stays on after "Shuffle everything", so "Newest first" came out shuffled.
+  const inOrder = (tracks) => play(tracks, 0, { shuffle: false });
+
   // Shuffle pulls from a wide slice so it is not the same twenty songs daily;
   // the ordered mixes play in their own order, because "most played, in order"
   // is a different intent from "surprise me".
@@ -86,7 +90,7 @@
       icon: Clock,
       tint: 'violet',
       load: () => api.songs('newest', MIX_SIZE),
-      start: (t) => play(t, 0),
+      start: inOrder,
     },
     {
       title: 'Most played',
@@ -94,7 +98,7 @@
       icon: Flame,
       tint: 'amber',
       load: () => api.songs('frequent', MIX_SIZE),
-      start: (t) => play(t, 0),
+      start: inOrder,
     },
     {
       title: 'Played recently',
@@ -102,7 +106,7 @@
       icon: History,
       tint: 'emerald',
       load: () => api.songs('recent', MIX_SIZE),
-      start: (t) => play(t, 0),
+      start: inOrder,
     },
   ];
 
@@ -124,7 +128,7 @@
         <Settings class="w-4 h-4" />
       </button>
       <button
-        on:click={load}
+        on:click={() => load()}
         aria-label="Refresh"
         class="w-11 h-11 shrink-0 flex items-center justify-center rounded-xl border border-slate-800 text-slate-400 active:bg-slate-900"
       >
@@ -136,7 +140,7 @@
   {#if error}
     <div class="rounded-xl border border-red-900/60 bg-red-950/40 p-4">
       <p class="text-xs text-red-200">{error}</p>
-      <button on:click={load} class="mt-3 h-11 px-4 rounded-lg bg-red-900/60 text-xs font-medium">
+      <button on:click={() => load()} class="mt-3 h-11 px-4 rounded-lg bg-red-900/60 text-xs font-medium">
         Try again
       </button>
     </div>

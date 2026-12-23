@@ -9,9 +9,17 @@
   import TrackList from '../components/TrackList.svelte';
   import Spinner from '../components/Spinner.svelte';
   import * as api from '../lib/api.js';
+  import { artistCounts, plural } from '../lib/format.js';
   import { openArtist, openPlaylist, openBook } from '../lib/nav.js';
   import { toast } from '../lib/toast.js';
-  import { libraryChanged } from '../lib/library-events.js';
+  import { createLists } from '../lib/lists.js';
+  import {
+    libraryChanged,
+    notePlaylistsChanged,
+    onChange,
+    playlistsChanged,
+    starsChanged,
+  } from '../lib/library-events.js';
 
   const TABS = [
     { id: 'playlists', label: 'Playlists' },
@@ -61,10 +69,7 @@
   $: shownBooks = !needle ? books : books?.filter((b) => has(needle, b.title, b.author));
 
   $: tabLabel = (TABS.find((t) => t.id === active)?.label || '').toLowerCase();
-  let loading = false;
-  let error = null;
 
-  let playlists = null;
   /** Holding a playlist row opens rename/delete, the same gesture a track row uses. */
   let sheetFor = null;
   let creatingPlaylist = false;
@@ -76,8 +81,8 @@
     if (!name || creatingBusy) return;
     creatingBusy = true;
     try {
-      const pl = await api.createPlaylist(name, []);
-      playlists = [pl, ...(playlists || [])];
+      await api.createPlaylist(name, []);
+      notePlaylistsChanged();
       toast(`Created “${name}”`, 'success');
       creatingPlaylist = false;
       newPlaylistName = '';
@@ -87,75 +92,45 @@
       creatingBusy = false;
     }
   }
-  let artists = null;
-  let starred = null;
 
-  let albums = [];
-  let books = null;
   let albumSort = 'alphabeticalByName';
-  let albumsLoaded = false;
   let moreAlbums = false;
   let loadingMore = false;
 
-  async function ensure(which) {
-    if (loading) return;
-    error = null;
-    try {
-      if (which === 'playlists' && !playlists) {
-        loading = true;
-        playlists = (await api.playlists()) || [];
-      } else if (which === 'artists' && !artists) {
-        loading = true;
-        artists = (await api.artists()) || [];
-      } else if (which === 'starred' && !starred) {
-        loading = true;
-        starred = await api.starred();
-      } else if (which === 'books' && !books) {
-        loading = true;
-        books = (await api.books()) || [];
-      } else if (which === 'albums' && !albumsLoaded) {
-        loading = true;
-        await loadAlbums(true);
-      }
-    } catch (err) {
-      error = err.message || 'Could not load your library';
-    } finally {
-      loading = false;
-    }
+  async function albumPage(offset) {
+    const rows = (await api.albums({ type: albumSort, size: PAGE, offset })) || [];
+    // The random order is drawn again on every call, so paging it would repeat and
+    // skip albums. One page is the only honest answer for that sort.
+    moreAlbums = rows.length >= PAGE && albumSort !== 'random';
+    return rows;
   }
 
-  async function loadAlbums(reset) {
-    if (reset) {
-      albums = [];
-      moreAlbums = false;
-    }
-    const page = await api.albums({ type: albumSort, size: PAGE, offset: albums.length });
-    const rows = page || [];
-    albums = reset ? rows : [...albums, ...rows];
-    // Navidrome reshuffles type=random on every call, so paging it would repeat
-    // and skip albums. One page is the only honest answer for that sort.
-    moreAlbums = rows.length === PAGE && albumSort !== 'random';
-    albumsLoaded = true;
-  }
+  const lists = createLists({
+    playlists: async () => (await api.playlists()) || [],
+    artists: async () => (await api.artists()) || [],
+    albums: () => albumPage(0),
+    starred: () => api.starred(),
+    books: async () => (await api.books()) || [],
+  });
 
-  async function changeSort(id) {
+  $: playlists = $lists.playlists.data;
+  $: artists = $lists.artists.data;
+  $: albums = $lists.albums.data || [];
+  $: starred = $lists.starred.data;
+  $: books = $lists.books.data;
+  $: loading = $lists[active].loading;
+  $: error = $lists[active].error;
+
+  function changeSort(id) {
     albumSort = id;
-    loading = true;
-    error = null;
-    try {
-      await loadAlbums(true);
-    } catch (err) {
-      error = err.message || 'Could not load albums';
-    } finally {
-      loading = false;
-    }
+    lists.load('albums');
   }
 
   async function more() {
     if (loadingMore) return;
     loadingMore = true;
     try {
-      await loadAlbums(false);
+      await lists.append('albums', (rows) => albumPage(rows.length));
     } catch (err) {
       toast(err.message || 'Could not load more albums', 'error');
     } finally {
@@ -165,34 +140,22 @@
 
   function select(id) {
     active = id;
-    ensure(id);
+    lists.ensure(id);
   }
 
-  onMount(() => ensure(active));
-
-  /**
-   * Drop cached lists when something is added to or removed from the library.
-   *
-   * This screen is hidden rather than unmounted on a tab switch, so each list
-   * loads once per session. Without this, a book deleted from its own screen is
-   * still sitting on the shelf when you navigate back - the delete looks like it
-   * did nothing.
-   *
-   * `first` skips the initial store read, which would otherwise clear the very
-   * lists onMount is about to populate.
-   */
-  let first = true;
-  $: if ($libraryChanged >= 0) {
-    if (first) {
-      first = false;
-    } else {
-      books = null;
-      albums = [];
-      albumsLoaded = false;
-      ensure(active);
-    }
-  }
-
+  // This screen is hidden rather than unmounted on a tab switch, so every list
+  // has to be told when it has gone out of date.
+  onMount(() => {
+    lists.ensure(active);
+    const stop = [
+      onChange(libraryChanged, () =>
+        lists.invalidate(['playlists', 'artists', 'albums', 'starred', 'books'], active),
+      ),
+      onChange(playlistsChanged, () => lists.invalidate(['playlists'], active)),
+      onChange(starsChanged, () => lists.invalidate(['starred', 'albums'], active)),
+    ];
+    return () => stop.forEach((off) => off());
+  });
 </script>
 
 <div class="px-4 py-4 space-y-4">
@@ -215,10 +178,14 @@
   <SearchField bind:value={q} placeholder="Search your {tabLabel}…" label="Search the library" />
 
   {#if error}
-    <p class="text-xs text-red-300">{error}</p>
-  {/if}
-
-  {#if loading}
+    <div class="py-16 flex flex-col items-center gap-3 text-center">
+      <p class="text-xs text-red-300">{error}</p>
+      <button
+        on:click={() => lists.load(active)}
+        class="h-11 px-5 rounded-xl border border-slate-700 text-xs font-medium">Try again</button
+      >
+    </div>
+  {:else if loading}
     <div class="py-16"><Spinner label="Loading" /></div>
   {:else if active === 'playlists'}
     <div class="space-y-3">
@@ -303,10 +270,7 @@
               <Artwork src={a.coverUrl} alt="" class="w-12 h-12 rounded-full shrink-0" />
               <span class="min-w-0 flex-1">
                 <span class="block text-sm truncate">{a.name}</span>
-                <span class="block text-[11px] text-slate-500">
-                  {a.albumCount}
-                  {a.albumCount === 1 ? 'album' : 'albums'}
-                </span>
+                <span class="block text-[11px] text-slate-500">{artistCounts(a)}</span>
               </span>
               <ChevronRight class="w-4 h-4 text-slate-600 shrink-0" />
             </button>
@@ -373,6 +337,7 @@
       <ul class="divide-y divide-slate-900">
         {#each shownBooks as b (b.id)}
           {@const pct = b.durationSec ? Math.min(100, (b.listenedSec / b.durationSec) * 100) : 0}
+          <li>
           <button
             on:click={() => openBook(b)}
             class="w-full flex items-center gap-3 py-2.5 text-left active:bg-slate-900/60"
@@ -395,12 +360,13 @@
                 </div>
               {:else}
                 <p class="text-[11px] text-slate-500 mt-0.5">
-                  {b.chapterCount} chapters · not started
+                  {plural(b.chapterCount, 'chapter', 'chapters')} · not started
                 </p>
               {/if}
             </div>
             <ChevronRight class="w-4 h-4 text-slate-600 shrink-0" />
           </button>
+          </li>
         {/each}
       </ul>
     {:else if books}
@@ -464,9 +430,4 @@
 
 </div>
 
-<PlaylistSheet
-  playlist={sheetFor}
-  on:close={() => (sheetFor = null)}
-  on:renamed={(e) => (playlists = playlists.map((p) => (p.id === e.detail.id ? e.detail : p)))}
-  on:deleted={(e) => (playlists = playlists.filter((p) => p.id !== e.detail.id))}
-/>
+<PlaylistSheet playlist={sheetFor} on:close={() => (sheetFor = null)} />

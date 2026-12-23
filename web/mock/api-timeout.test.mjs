@@ -86,10 +86,46 @@ const cmdTook = Date.now() - cmdStart;
 assert.ok(cmdTook < 6000, `the command deadline must be bounded, took ${cmdTook}ms`);
 assert.ok(commandAborted, 'the command request must be aborted');
 
+// --- a slow source is not a dead link -----------------------------------------
+//
+// The first version of the deadline applied to every call alike, and Explore
+// answered "Cannot reach the server" every time: the server needs 14s to build a
+// deck. Reported 2026-12-23. Each of these waits on YouTube or another source.
+
+const deadlines = [];
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...rest) => {
+  deadlines.push(ms);
+  return realSetTimeout(fn, ms, ...rest);
+};
+globalThis.fetch = async () => new Response('[]', { status: 200 });
+const rel = { artist: 'a', title: 't', mbid: '' };
+for (const [name, call] of Object.entries({
+  deck: () => api.deck(),
+  newReleases: () => api.newReleases(),
+  releaseTracks: () => api.releaseTracks(rel),
+  releaseSource: () => api.releaseSource(rel),
+  acquireRelease: () => api.acquireRelease(rel),
+  acquireSearch: () => api.acquireSearch('x'),
+  acquireAlbums: () => api.acquireAlbums('x'),
+  albumMissing: () => api.albumMissing('x'),
+  booksSearch: () => api.booksSearch('x'),
+  booksChapters: () => api.booksChapters({}),
+})) {
+  deadlines.length = 0;
+  await call();
+  assert.ok(deadlines[0] >= 60000, `${name} gives up after ${deadlines[0]}ms`);
+}
+// The library itself still fails fast: it answers in milliseconds or not at all.
+deadlines.length = 0;
+await api.home();
+assert.ok(deadlines[0] <= 10000, `home waits ${deadlines[0]}ms on a dead link`);
+globalThis.setTimeout = realSetTimeout;
+
 // --- an ordinary answer is untouched ------------------------------------------
 
 globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
 assert.deepEqual(await api.me({ timeoutMs: 60 }), { ok: true });
 
 restore();
-console.log('api timeout: 4 PASS');
+console.log('api timeout: 5 PASS');

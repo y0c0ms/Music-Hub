@@ -6,8 +6,8 @@
   import { player, play, enqueue } from '../lib/player.js';
   import { longpress } from '../lib/longpress.js';
   import { swipeable } from '../lib/swipe.js';
-  import { subtitleFor, removedIds, markRemoved } from '../lib/track.js';
-  import * as api from '../lib/api.js';
+  import { subtitleFor, removedIds, markRemoved, isStarred, starOverrides } from '../lib/track.js';
+  import { toggleStar } from '../lib/stars.js';
   import { toast } from '../lib/toast.js';
 
   export let tracks = [];
@@ -53,36 +53,16 @@
   // play() always matches what was actually tapped.
   $: visible = tracks.filter((t) => !$removedIds.has(t.id));
 
-  async function toggleStar(i) {
-    const t = visible[i];
-    const want = !t.starred;
-    const at = tracks.findIndex((x) => x.id === t.id);
-    tracks[at] = { ...t, starred: want };
-    tracks = tracks;
-    try {
-      await (want ? api.star(t.id) : api.unstar(t.id));
-    } catch (err) {
-      // Put the star back rather than lie about what Navidrome stored.
-      tracks[at] = { ...tracks[at], starred: !want };
-      tracks = tracks;
-      toast(err.message || 'Could not update favourite', 'error');
-    }
-  }
-
   // Recorded globally rather than spliced out locally, because the same song is
   // usually on screen in two or three other lists at the same time.
   function dropped(e) {
     markRemoved(e.detail.id);
   }
-
-  function updated(e) {
-    const t = e.detail;
-    tracks = tracks.map((x) => (x.id === t.id ? { ...x, starred: t.starred } : x));
-  }
 </script>
 
 <ul class="divide-y divide-slate-900">
   {#each visible as t, i (t.id + ':' + i)}
+    {@const starred = isStarred(t, $starOverrides)}
     <li
       use:swipeable
       on:swipe={(e) => onSwipe(t, e)}
@@ -163,13 +143,13 @@
       </button>
 
       <button
-        on:click={() => toggleStar(i)}
-        aria-label={t.starred ? 'Remove from favourites' : 'Add to favourites'}
-        aria-pressed={!!t.starred}
+        on:click={() => toggleStar(t)}
+        aria-label={starred ? 'Remove from favourites' : 'Add to favourites'}
+        aria-pressed={starred}
         class="w-11 h-11 shrink-0 flex items-center justify-center rounded-lg active:bg-slate-900/50"
       >
         <Star
-          class="w-4 h-4 {t.starred ? 'text-amber-400 fill-amber-400' : 'text-slate-600'}"
+          class="w-4 h-4 {starred ? 'text-amber-400 fill-amber-400' : 'text-slate-600'}"
         />
       </button>
       </div>
@@ -181,5 +161,4 @@
   track={sheetFor}
   on:close={() => (sheetFor = null)}
   on:deleted={dropped}
-  on:changed={updated}
 />

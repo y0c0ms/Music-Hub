@@ -20,7 +20,8 @@
   import Artwork from './Artwork.svelte';
   import DevicePicker from './DevicePicker.svelte';
   import { fmtTime } from '../lib/format.js';
-  import { isPlaceholderAlbum } from '../lib/track.js';
+  import { isPlaceholderAlbum, isStarred, starOverrides } from '../lib/track.js';
+  import { toggleStar } from '../lib/stars.js';
   import {
     player,
     progress,
@@ -38,7 +39,6 @@
     removeAt,
     drop,
   } from '../lib/player.js';
-  import * as api from '../lib/api.js';
   import { toast } from '../lib/toast.js';
 
   export let onClose = () => {};
@@ -49,6 +49,7 @@
   let scrubValue = 0;
 
   $: track = $player.track;
+  $: starred = isStarred(track, $starOverrides);
   $: duration = $progress.duration || track?.duration || 0;
 
   // Queue-row swipe. Only one row is ever mid-swipe, so a single offset drives
@@ -109,24 +110,6 @@
     if (!scrubbing) return;
     scrubbing = false;
     seek(scrubValue);
-  }
-
-  async function toggleStar() {
-    if (!track) return;
-    const id = track.id;
-    const want = !track.starred;
-    const mark = (v) => (t) => (t && t.id === id ? { ...t, starred: v } : t);
-    player.update((p) => ({ ...p, track: mark(want)(p.track), queue: p.queue.map(mark(want)) }));
-    try {
-      await (want ? api.star(id) : api.unstar(id));
-    } catch (err) {
-      player.update((p) => ({
-        ...p,
-        track: mark(!want)(p.track),
-        queue: p.queue.map(mark(!want)),
-      }));
-      toast(err.message || 'Could not update favourite', 'error');
-    }
   }
 
 </script>
@@ -270,7 +253,7 @@
       </div>
     {/if}
 
-    <div class="shrink-0 px-6 pb-6 pb-safe space-y-4">
+    <div class="shrink-0 px-6 pb-sheet space-y-4">
       <div class="flex items-end gap-3">
         <div class="min-w-0 flex-1">
           <h2 class="text-lg font-semibold truncate">{track.title}</h2>
@@ -280,12 +263,12 @@
           {/if}
         </div>
         <button
-          on:click={toggleStar}
-          aria-label={track.starred ? 'Remove from favourites' : 'Add to favourites'}
-          aria-pressed={!!track.starred}
+          on:click={() => toggleStar(track)}
+          aria-label={starred ? 'Remove from favourites' : 'Add to favourites'}
+          aria-pressed={starred}
           class="w-11 h-11 shrink-0 flex items-center justify-center"
         >
-          <Star class="w-5 h-5 {track.starred ? 'text-amber-400 fill-amber-400' : 'text-slate-500'}" />
+          <Star class="w-5 h-5 {starred ? 'text-amber-400 fill-amber-400' : 'text-slate-500'}" />
         </button>
       </div>
 

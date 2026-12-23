@@ -12,13 +12,15 @@
   import * as api from '../lib/api.js';
   import { isAlbumDone, isAlbumBusy } from '../lib/albumState.js';
   import { play } from '../lib/player.js';
-  import { fmtTime, fmtPlays } from '../lib/format.js';
+  import { artistCounts, fmtTime, fmtPlays } from '../lib/format.js';
   import { openArtist, setTab, openAlbum as navToAlbum, tab } from '../lib/nav.js';
   import { toast } from '../lib/toast.js';
   import { noteLibraryChanged } from '../lib/library-events.js';
 
   let q = '';
   let results = null;
+  /** What `results` answers, which trails `q` while someone is still typing. */
+  let resultsFor = '';
   let searching = false;
   let error = null;
 
@@ -135,11 +137,22 @@
       return;
     }
     searching = true;
-    acqLoading = true;
+    // The list for the mode on screen, not always the songs one: Albums and
+    // Audiobooks said "nothing found" for a term that had not been looked up yet.
+    markLooking();
     debounce = setTimeout(() => run(term), 300);
   }
 
+  function markLooking() {
+    acqLoading = onlineMode === 'songs';
+    albLoading = onlineMode === 'albums';
+    bookLoading = onlineMode === 'books';
+  }
+
   function run(term) {
+    // Also reached by switching mode, when the previous lookup is still running.
+    ctrl?.abort();
+    markLooking();
     const mine = ++seq;
     ctrl = new AbortController();
     const signal = ctrl.signal;
@@ -149,6 +162,7 @@
       .then((r) => {
         if (mine !== seq) return;
         results = r;
+        resultsFor = term;
         error = null;
       })
       .catch((err) => {
@@ -162,7 +176,6 @@
 
     if (onlineMode === 'albums') {
 
-    albLoading = true;
     api
       .acquireAlbums(term, signal)
       .then((rows) => {
@@ -205,7 +218,6 @@
 
     if (onlineMode === 'books') {
 
-    bookLoading = true;
     api
       .booksSearch(term, signal)
       .then((rows) => {
@@ -492,10 +504,7 @@
                 <Artwork src={a.coverUrl} alt="" class="w-11 h-11 rounded-full shrink-0" />
                 <span class="min-w-0 flex-1">
                   <span class="block text-sm truncate">{a.name}</span>
-                  <span class="block text-[11px] text-slate-500">
-                    {a.albumCount}
-                    {a.albumCount === 1 ? 'album' : 'albums'}
-                  </span>
+                  <span class="block text-[11px] text-slate-500">{artistCounts(a)}</span>
                 </span>
               </button>
             </li>
@@ -505,7 +514,7 @@
     {/if}
 
     {#if emptyLocal}
-      <p class="pt-8 text-center text-xs text-slate-500">Nothing in your library matches “{q}”.</p>
+      <p class="pt-8 text-center text-xs text-slate-500">Nothing in your library matches “{resultsFor}”.</p>
     {/if}
   {/if}
 

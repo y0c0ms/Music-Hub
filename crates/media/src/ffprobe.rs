@@ -73,7 +73,7 @@ impl Probe {
     #[must_use]
     pub fn year(&self) -> i32 {
         let d = self.tag("date");
-        first_int(if d.is_empty() { self.tag("year") } else { d })
+        year_of(if d.is_empty() { self.tag("year") } else { d })
     }
 }
 
@@ -202,6 +202,18 @@ async fn probe_has_cover(path: &Path) -> Result<bool, MediaError> {
     Ok(out.lines().any(|l| l.trim() == "1"))
 }
 
+/// The year of a date tag, whether written `2021`, `2021-12-09` or `20211209`.
+/// yt-dlp writes the last form, which read as one number gave the year 20211209.
+fn year_of(s: &str) -> i32 {
+    let digits: String = s
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(4)
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
 fn first_int(s: &str) -> i32 {
     let digits: String = s.trim().chars().take_while(char::is_ascii_digit).collect();
     digits.parse().unwrap_or(0)
@@ -240,6 +252,14 @@ mod tests {
         assert_eq!(first_int(" 07 "), 7);
         assert_eq!(first_int("none"), 0);
         assert_eq!(first_int(""), 0);
+    }
+
+    #[test]
+    fn a_compact_date_gives_its_year_not_the_whole_number() {
+        assert_eq!(year_of("20211209"), 2021);
+        assert_eq!(year_of("2021-12-09"), 2021);
+        assert_eq!(year_of("1995"), 1995);
+        assert_eq!(year_of(""), 0);
     }
 
     #[tokio::test]

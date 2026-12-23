@@ -158,6 +158,12 @@ body {
   .pb-safe {
     padding-bottom: env(safe-area-inset-bottom);
   }
+  /* The bottom of a sheet or of the player: its own padding PLUS the inset. With
+     .pb-safe beside a padding class the inset replaced it, and on a phone without
+     one the last button was flush with the edge of the screen. */
+  .pb-sheet {
+    padding-bottom: calc(1.25rem + env(safe-area-inset-bottom));
+  }
   .pt-safe {
     padding-top: env(safe-area-inset-top);
   }

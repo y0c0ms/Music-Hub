@@ -159,7 +159,9 @@ pub async fn albums(
     let type_raw = q.kind.as_deref().unwrap_or("alphabeticalByName");
     let kind = AlbumSort::parse(type_raw)
         .ok_or_else(|| AppError::bad_request(format!("unknown album type: {type_raw}")))?;
-    let size = clamp(q.size.as_deref(), 100, 100, 500);
+    // No lower bound above 1. The app pages by 60 and stops at a page of another
+    // length, so answering 100 rows to a request for 60 hid every later album.
+    let size = clamp(q.size.as_deref(), 100, 1, 500);
     let offset = offset_of(q.offset.as_deref());
     let albums = browse::albums(
         &state.pool,

@@ -3,7 +3,6 @@
   import {
     ChevronLeft,
     LogOut,
-    Unlink,
     Download,
     CheckCircle2,
     Sun,
@@ -15,6 +14,7 @@
   import * as saved from '../lib/saved.js';
   import { theme, resolved, setTheme } from '../lib/theme.js';
   import * as api from '../lib/api.js';
+  import { plural } from '../lib/format.js';
   import { hardUpdate } from '../lib/appUpdate.js';
   import { toast } from '../lib/toast.js';
   import Spinner from '../components/Spinner.svelte';
@@ -169,17 +169,6 @@
       loading = false;
     }
   });
-
-  async function unlinkNavidrome() {
-    if (!window.confirm('Unlink your Navidrome account? You will have to enter the password again.'))
-      return;
-    try {
-      await api.unlink();
-      window.location.reload();
-    } catch (err) {
-      toast(err.message || 'Could not unlink', 'error');
-    }
-  }
 
   async function saveListenBrainz() {
     if (!token) return;
@@ -474,8 +463,8 @@
         </p>
         <div class="flex items-center gap-2 text-sm">
           <CloudOff class="w-4 h-4 text-slate-500" />
-          <span class="tabular-nums">{$savedTracks.length}</span>
-          <span class="text-slate-500">songs · {savedMB(savedBytes)}</span>
+          <span class="tabular-nums">{plural($savedTracks.length, 'song', 'songs')}</span>
+          <span class="text-slate-500">· {savedMB(savedBytes)}</span>
         </div>
         <button
           on:click={clearSaved}
@@ -549,10 +538,6 @@
       <div class="rounded-xl border border-slate-800 bg-slate-900/30 p-4 space-y-4">
         <p class="text-[13px] text-slate-400">
           Signed in as <span class="text-slate-200 font-medium">{user?.displayName || user?.username || '—'}</span>
-          {#if user?.navidromeUser}
-            <br />
-            Navidrome <span class="text-slate-200 font-medium">{user.navidromeUser}</span>
-          {/if}
         </p>
         <div class="flex gap-2">
           <button
@@ -560,12 +545,6 @@
             class="flex-1 h-11 rounded-lg bg-slate-800 text-xs font-medium text-slate-200 flex items-center justify-center gap-2 active:bg-slate-700 transition-colors"
           >
             <LogOut class="w-4 h-4" /> Sign out
-          </button>
-          <button
-            on:click={unlinkNavidrome}
-            class="flex-1 h-11 rounded-lg border border-slate-700 text-xs font-medium text-slate-300 flex items-center justify-center gap-2 active:bg-slate-800 transition-colors"
-          >
-            <Unlink class="w-4 h-4" /> Unlink Navidrome
           </button>
         </div>
       </div>
@@ -634,7 +613,7 @@
                   on:click={() => showTokenInput = true}
                   class="flex-1 h-10 rounded-lg border border-slate-700 text-slate-200 text-xs font-medium active:bg-slate-800 transition-colors"
                 >
-                  Change token
+                  {settings.listenBrainzTokenSet ? 'Change token' : 'Add your token'}
                 </button>
                 {#if settings.listenBrainzTokenSet}
                   <button

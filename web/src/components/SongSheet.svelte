@@ -22,6 +22,8 @@
   import * as api from '../lib/api.js';
   import { toast } from '../lib/toast.js';
   import { noteLibraryChanged } from '../lib/library-events.js';
+  import { isStarred, starOverrides } from '../lib/track.js';
+  import { toggleStar } from '../lib/stars.js';
 
   export let track = null;
 
@@ -53,6 +55,7 @@
   let picking = null;
 
   $: if (track) confirming = false;
+  $: starred = isStarred(track, $starOverrides);
 
   function close() {
     dispatch('close');
@@ -109,17 +112,6 @@
       busy = false;
     }
   }
-
-  async function star() {
-    const want = !track.starred;
-    try {
-      await (want ? api.star(track.id) : api.unstar(track.id));
-      track = { ...track, starred: want };
-      dispatch('changed', track);
-    } catch (err) {
-      toast(err.message || 'Could not update favourite', 'error');
-    }
-  }
 </script>
 
 {#if track}
@@ -128,7 +120,7 @@
     class="fixed inset-0 z-40 bg-slate-950/70 backdrop-blur-sm flex items-end"
     on:click|self={close}
   >
-    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-950 p-4 pb-safe space-y-4">
+    <div class="w-full rounded-t-2xl border-t border-slate-800 bg-slate-950 p-4 pb-sheet space-y-4">
       <div class="flex items-start gap-3">
         <Artwork src={track.coverUrl} alt="" class="w-16 h-16 rounded-xl shrink-0" />
         <div class="min-w-0 flex-1">
@@ -161,11 +153,11 @@
           <ListEnd class="w-4 h-4" /> Queue
         </button>
         <button
-          on:click={star}
+          on:click={() => toggleStar(track)}
           class="h-12 rounded-xl border border-slate-800 flex flex-col items-center justify-center gap-1 text-[11px] text-slate-300 active:bg-slate-900"
         >
-          <Star class="w-4 h-4 {track.starred ? 'text-amber-400 fill-amber-400' : ''}" />
-          {track.starred ? 'Starred' : 'Star'}
+          <Star class="w-4 h-4 {starred ? 'text-amber-400 fill-amber-400' : ''}" />
+          {starred ? 'Starred' : 'Star'}
         </button>
         <button
           on:click={toggleSaved}
