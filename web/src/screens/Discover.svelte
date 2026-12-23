@@ -73,7 +73,9 @@
     relSheetFor = relKey(r);
     relSheetError = null;
     try {
-      relSheet = await api.releaseTracks(r);
+      const album = await api.releaseTracks(r);
+      // A tracklist put together song by song has no artwork; the row does.
+      relSheet = { ...album, thumb: album.thumb || r.coverUrl };
     } catch (e) {
       relSheetError = e.message || 'Could not load the tracklist';
     } finally {
