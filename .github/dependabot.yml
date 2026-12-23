@@ -67,11 +67,14 @@ updates:
 
   # Python tools in the runtime image (docker/requirements.txt) and the CI
   # coverage tool (.github/ci-requirements.txt), both hash-pinned.
+  # yt-dlp is checked daily and without the cooldown: YouTube changes break old
+  # versions, and a week's delay means a week of failed downloads.
   - package-ecosystem: pip
     directory: /docker
-    schedule: {interval: weekly, day: monday}
+    schedule: {interval: daily}
     cooldown:
       default-days: 7
+      exclude: [yt-dlp, yt-dlp-ejs]
     groups:
       python-image:
         patterns: ["*"]
