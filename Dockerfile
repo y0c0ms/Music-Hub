@@ -14,7 +14,7 @@ ARG MH_COMMIT=unknown
 # --- 1. PWA -------------------------------------------------------------------
 # Base images are pinned by digest so a rebuild of the same commit uses the same
 # bytes; Dependabot (docker ecosystem) proposes digest updates.
-FROM node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914 AS web
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 # npm ci installs exactly the committed lockfile (integrity hashes included) and
@@ -29,7 +29,7 @@ ENV MH_VERSION=${MH_VERSION} MH_COMMIT=${MH_COMMIT}
 RUN npm run build
 
 # --- 2. Rust binary (musl, PWA embedded) --------------------------------------
-FROM rust:1.94-alpine@sha256:77237dd363a0b127bb5ef532c2d64c0deb380b738e43a9c4bdac73398d6d0a08 AS build
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 # build-base gives gcc + musl-dev, which ring (via reqwest/sqlx rustls) needs.
 RUN apk add --no-cache build-base
 WORKDIR /src
@@ -55,7 +55,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # 3.21 reached end of life and carried 1 critical + 23 high CVEs (trivy,
 # 2026-11-05); 3.24 with `apk upgrade` scans clean. The release workflow scans
 # the built image and refuses to publish on any fixable HIGH/CRITICAL.
-FROM alpine:3.24@sha256:ce9e1e6d23f04a0b7593445a062a9fc73ed52f8260b9396f77a958295ad18ee7
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # yt-dlp comes from pip, NOT apk: Alpine's package lags and YouTube rejects it.
 # mutagen is REQUIRED — yt-dlp's --embed-thumbnail refuses to run on Opus
 # without it, and the tag rewrite shells to python3 + mutagen because ffmpeg's
